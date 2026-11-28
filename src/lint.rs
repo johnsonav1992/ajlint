@@ -48,8 +48,6 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
         lines: LineIndex::new(source),
         comments: ret.program.comments.iter().map(|c| c.span).collect(),
         diagnostics: Vec::new(),
-        jsx_broken: Vec::new(),
-        jsx_suppress: 0,
         skip: Default::default(),
     };
 
@@ -140,8 +138,6 @@ struct Linter<'s, 'c> {
     lines: LineIndex,
     comments: Vec<Span>,
     diagnostics: Vec<Diagnostic>,
-    jsx_broken: Vec<bool>,
-    jsx_suppress: u32,
     skip: std::collections::HashSet<u32>,
 }
 
@@ -227,7 +223,7 @@ impl<'s, 'c> Linter<'s, 'c> {
             _ => Category::Expr,
         };
 
-        if multiline {
+        if multiline && base != Category::Assert {
             Category::Block
         } else {
             base
@@ -301,22 +297,15 @@ impl<'s, 'c> Linter<'s, 'c> {
                 .any(|d| self.line_text(line - 1).trim_start().starts_with(d))
     }
 
-    fn needs_split(&self, span: Span, items: &[Option<Span>], simple: bool) -> bool {
+    fn needs_split(&self, span: Span, items: &[Option<Span>]) -> bool {
         let open_line = self.lines.line(span.start);
 
         if !self.cfg.rules.multiline_collections
-            || self.jsx_suppress > 0
             || self.skip.contains(&span.start)
             || items.iter().flatten().count() < 2
             || self.is_guarded(open_line)
         {
             return false;
-        }
-
-        if !self.is_multiline(span) {
-            let width = self.line_text(open_line).trim_end().chars().count();
-
-            return !simple || width > self.cfg.options.print_width;
         }
 
         let mut prev_line = open_line;
@@ -332,8 +321,8 @@ impl<'s, 'c> Linter<'s, 'c> {
         self.lines.line(span.end - 1) == prev_line
     }
 
-    fn check_collection(&mut self, kind: &str, span: Span, items: &[Option<Span>], simple: bool, last_is_rest: bool) {
-        if !self.needs_split(span, items, simple) {
+    fn check_collection(&mut self, kind: &str, span: Span, items: &[Option<Span>], last_is_rest: bool) {
+        if !self.needs_split(span, items) {
             return;
         }
 
@@ -397,69 +386,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         })
     }
 
-    fn jsx_tag_is_broken(&self, el: &JSXElement) -> bool {
-        let open = &el.opening_element;
-        let mut prev_line = self.lines.line(open.span.start);
 
-        for attr in &open.attributes {
-            let line = self.lines.line(attr.span().start);
-
-            if line <= prev_line {
-                return false;
-            }
-
-            prev_line = line;
-        }
-
-        let Some(close) = &el.closing_element else {
-            return true;
-        };
-
-        let inner = &self.src[open.span.end as usize..close.span.start as usize];
-
-        inner.trim().is_empty()
-            || (inner[..inner.len() - inner.trim_start().len()].contains('\n')
-                && inner[inner.trim_end().len()..].contains('\n'))
-    }
-}
-
-fn simple_expr(e: &Expression) -> bool {
-    match e {
-        Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BigIntLiteral(_)
-        | Expression::StringLiteral(_)
-        | Expression::RegExpLiteral(_)
-        | Expression::Identifier(_)
-        | Expression::ThisExpression(_) => true,
-        Expression::TemplateLiteral(t) => t.expressions.iter().all(simple_expr),
-        Expression::StaticMemberExpression(m) => simple_expr(&m.object),
-        Expression::ComputedMemberExpression(m) => simple_expr(&m.object) && simple_expr(&m.expression),
-        Expression::PrivateFieldExpression(m) => simple_expr(&m.object),
-        Expression::UnaryExpression(u) => simple_expr(&u.argument),
-        Expression::TSAsExpression(x) => simple_expr(&x.expression),
-        Expression::TSNonNullExpression(x) => simple_expr(&x.expression),
-        Expression::ParenthesizedExpression(x) => simple_expr(&x.expression),
-        Expression::CallExpression(c) => simple_expr(&c.callee) && c.arguments.iter().all(simple_arg),
-        Expression::NewExpression(c) => simple_expr(&c.callee) && c.arguments.iter().all(simple_arg),
-        _ => false,
-    }
-}
-
-fn simple_arg(a: &Argument) -> bool {
-    match a {
-        Argument::SpreadElement(s) => simple_expr(&s.argument),
-        _ => a.as_expression().is_some_and(simple_expr),
-    }
-}
-
-fn simple_binding(p: &BindingPattern) -> bool {
-    match p {
-        BindingPattern::BindingIdentifier(_) => true,
-        BindingPattern::AssignmentPattern(a) => simple_binding(&a.left) && simple_expr(&a.right),
-        _ => false,
-    }
 }
 
 fn reindent(text: &str, old: usize, new: usize) -> String {
@@ -489,29 +416,6 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_statements(self, it);
     }
 
-    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-        let saved = std::mem::take(&mut self.jsx_suppress);
-
-        walk::walk_function_body(self, it);
-        self.jsx_suppress = saved;
-    }
-
-    fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
-        let broken = self.jsx_tag_is_broken(it);
-
-        self.jsx_broken.push(broken);
-        walk::walk_jsx_element(self, it);
-        self.jsx_broken.pop();
-    }
-
-    fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
-        let suppress = !self.jsx_broken.last().copied().unwrap_or(true) as u32;
-
-        self.jsx_suppress += suppress;
-        walk::walk_jsx_attribute(self, it);
-        self.jsx_suppress -= suppress;
-    }
-
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
         let typed_pattern = it.items.iter().find_map(|p| match &p.pattern {
             BindingPattern::ObjectPattern(op) if p.type_annotation.is_some() => Some(op),
@@ -521,11 +425,10 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
         if let Some(op) = typed_pattern {
             let mut items: Vec<Option<Span>> = op.properties.iter().map(|p| Some(p.span)).collect();
-            let simple = op.properties.iter().all(|p| simple_binding(&p.value));
 
             items.extend(op.rest.as_ref().map(|r| Some(r.span)));
 
-            if wrapped && !self.is_multiline(it.span) && self.needs_split(op.span, &items, simple) {
+            if wrapped && !self.is_multiline(it.span) && self.needs_split(op.span, &items) {
                 let mut params: Vec<Option<Span>> = it.items.iter().map(|p| Some(p.span)).collect();
 
                 params.extend(it.rest.as_ref().map(|r| Some(r.span)));
@@ -546,34 +449,24 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
             .iter()
             .map(|e| (!matches!(e, ArrayExpressionElement::Elision(_))).then(|| e.span()))
             .collect();
-        let simple = it.elements.iter().all(|e| match e {
-            ArrayExpressionElement::SpreadElement(s) => simple_expr(&s.argument),
-            ArrayExpressionElement::Elision(_) => true,
-            _ => e.as_expression().is_some_and(simple_expr),
-        });
 
-        self.check_collection("array", it.span, &items, simple, false);
+        self.check_collection("array", it.span, &items, false);
         walk::walk_array_expression(self, it);
     }
 
     fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
         let items: Vec<Option<Span>> = it.properties.iter().map(|p| Some(p.span())).collect();
-        let simple = it.properties.iter().all(|p| match p {
-            ObjectPropertyKind::ObjectProperty(p) => !p.method && p.kind == PropertyKind::Init && simple_expr(&p.value),
-            ObjectPropertyKind::SpreadProperty(s) => simple_expr(&s.argument),
-        });
 
-        self.check_collection("object", it.span, &items, simple, false);
+        self.check_collection("object", it.span, &items, false);
         walk::walk_object_expression(self, it);
     }
 
     fn visit_object_pattern(&mut self, it: &ObjectPattern<'a>) {
         if self.cfg.options.include_destructuring {
             let mut items: Vec<Option<Span>> = it.properties.iter().map(|p| Some(p.span)).collect();
-            let simple = it.properties.iter().all(|p| simple_binding(&p.value));
 
             items.extend(it.rest.as_ref().map(|r| Some(r.span)));
-            self.check_collection("destructured object", it.span, &items, simple, it.rest.is_some());
+            self.check_collection("destructured object", it.span, &items, it.rest.is_some());
         }
 
         walk::walk_object_pattern(self, it);
@@ -582,10 +475,9 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     fn visit_array_pattern(&mut self, it: &ArrayPattern<'a>) {
         if self.cfg.options.include_destructuring {
             let mut items: Vec<Option<Span>> = it.elements.iter().map(|e| e.as_ref().map(|p| p.span())).collect();
-            let simple = it.elements.iter().flatten().all(simple_binding);
 
             items.extend(it.rest.as_ref().map(|r| Some(r.span)));
-            self.check_collection("destructured array", it.span, &items, simple, it.rest.is_some());
+            self.check_collection("destructured array", it.span, &items, it.rest.is_some());
         }
 
         walk::walk_array_pattern(self, it);

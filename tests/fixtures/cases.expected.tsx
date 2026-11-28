@@ -1,16 +1,41 @@
 function toast(error: string) {
-  if (error) return { text: error, tone: 'error' };
+  if (error) return {
+    text: error,
+    tone: 'error',
+  };
 
-  const statuses = ['draft', 'sent', 'paid'];
-  let [, a, b] = pair;
-  const [first, , third] = list;
+  const statuses = [
+    'draft',
+    'sent',
+    'paid',
+  ];
+
+  let [
+    ,
+    a,
+    b,
+  ] = pair;
+
+  const [
+    first,
+    ,
+    third,
+  ] = list;
 
   const opts = {
     method: 'GET',
-    headers: { a: 1, b: 2 },
+    headers: {
+      a: 1,
+      b: 2,
+    },
   };
 
-  const cb = ({ a, b }: Props) => a + b;
+  const cb = (
+    {
+      a,
+      b,
+    }: Props,
+  ) => a + b;
 
   const long = (
     {
@@ -30,7 +55,13 @@ function toast(error: string) {
   return z;
 }
 
-const el = <Box sx={{ p: 2, m: 1 }} items={[a, b]} />;
+const el = <Box sx={{
+  p: 2,
+  m: 1,
+}} items={[
+  a,
+  b,
+]} />;
 
 const el2 = (
   <Box
@@ -39,7 +70,10 @@ const el2 = (
       m: 1,
       onX: () => 1,
     }}
-    items={[a, b]}
+    items={[
+      a,
+      b,
+    ]}
   >
     <Child />
   </Box>
@@ -52,5 +86,8 @@ test('x', () => {
   click();
 
   expect(screen.getByText('hi')).toBeTruthy();
-  expect(user.calls).toEqual([1, 2]);
+  expect(user.calls).toEqual([
+    1,
+    2,
+  ]);
 });

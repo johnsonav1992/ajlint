@@ -7,7 +7,7 @@ A small, fast linter and fixer for JS/TS, built in Rust on the `oxc` parser. It 
 | Rule | Fix | What it wants |
 | --- | --- | --- |
 | `blank-before-return` | auto | a blank line before `return` (unless it's first in the block) |
-| `multiline-collections` | auto | arrays/objects (and destructuring) with 2+ entries listed one per line, unless the collection fits in `print-width` and holds only simple values (literals, identifiers, member access, short calls). Typed parameter destructuring that must split moves to its own line first. Literals in JSX attributes split only when the tag is already one-attribute-per-line. Lines under `// @ts-expect-error`, `// @ts-ignore`, `// eslint-disable-next-line` are left alone. |
+| `multiline-collections` | auto | arrays/objects (and destructuring) with 2+ entries listed one per line. Array holes (`[, a]`) aren't entries. A typed destructured parameter moves onto its own lines first. Lines under `// @ts-expect-error`, `// @ts-ignore`, `// eslint-disable-next-line` are left alone. |
 | `logical-spacing` | auto | blank lines between logical chunks: around multi-line blocks (`if`/`for`/`try`/functions/callbacks), and when the kind of statement changes (imports → types → declarations → calls → assertions (`expect`/`assert`) → control flow) |
 
 Consecutive statements of the same kind (a run of `const`s, a run of calls) stay together.
@@ -38,7 +38,6 @@ logical-spacing = true
 
 [options]
 indent = 2
-print-width = 80
 trailing-comma = true
 include-destructuring = true
 include = ["src", "app/routes"]   # used when no paths are passed
