@@ -9,7 +9,7 @@ A small, fast linter and fixer for JS/TS, built in Rust on the `oxc` parser. It 
 | `blank-before-return` | auto | a blank line before `return` (unless it's first in the block) |
 | `multiline-collections` | auto | arrays/objects (and destructuring) with 2+ entries listed one per line. Array holes (`[, a]`) aren't entries. Destructured function parameters indent their entries two levels, with `}` back at the function's indent. |
 | `logical-spacing` | auto | blank lines between logical chunks: around multi-line blocks (`if`/`for`/`try`/functions/callbacks), and when the kind of statement changes (imports → types → declarations → calls → assertions (`expect`/`assert`) → control flow) |
-| `jsx-props` | auto | JSX tags with 2+ props list one prop per line, with `>` / `/>` on its own line; 0–1 props stay inline. Multi-line JSX after `=`, `=>` or `return` is wrapped in `( )`, and as a sole call argument it moves onto its own lines inside the call's parens |
+| `jsx-props` | auto | JSX tags with 2+ props (or any prop spanning several lines) list one prop per line, with `>` / `/>` on its own line; 0–1 props stay inline. Multi-line JSX after `=`, `=>` or `return` is wrapped in `( )`, and as a sole call argument it moves onto its own lines inside the call's parens. A multi-line `&&` / `||` / `??` / `? :` inside `{ }` (as a child or a prop value) puts the braces on their own lines and wraps the JSX in `( )` |
 | `jsx-child` | auto | a tag with exactly one child puts that child on its own line(s) |
 
 A statement directly under `// @ts-expect-error`, `// @ts-ignore` or `// eslint-disable-next-line` is never reflowed by any rule, so the directive stays on the line it guards.

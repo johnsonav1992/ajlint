@@ -45,8 +45,16 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
         param_patterns: Default::default(),
         call_args: Default::default(),
         frozen: Vec::new(),
+        tall_templates: Vec::new(),
     };
 
+    let mut finder = TemplateFinder {
+        lines: &linter.lines,
+        found: Vec::new(),
+    };
+
+    finder.visit_program(&ret.program);
+    linter.tall_templates = finder.found;
     linter.visit_program(&ret.program);
 
     LintResult {
@@ -140,6 +148,7 @@ struct Linter<'s, 'c> {
     param_patterns: HashSet<u32>,
     call_args: HashSet<u32>,
     frozen: Vec<Span>,
+    tall_templates: Vec<Span>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -422,10 +431,16 @@ impl<'s, 'c> Linter<'s, 'c> {
         })
     }
 
+    fn has_tall_template(&self, span: Span) -> bool {
+        self.tall_templates
+            .iter()
+            .any(|t| t.start >= span.start && t.end <= span.end)
+    }
+
     fn moved_item_text(&self, item: Span, base: &str, inner: &str) -> Option<String> {
         let text = &self.src[item.start as usize..item.end as usize];
 
-        if text.contains('`') && text.contains('\n') {
+        if self.has_tall_template(item) {
             return None;
         }
 
@@ -445,13 +460,15 @@ impl<'s, 'c> Linter<'s, 'c> {
     fn check_wrap(&mut self, span: Span, splits: bool, open: Option<u32>) {
         let line = self.lines.line(span.start);
         let before = self.src[self.lines.starts[line] as usize..span.start as usize].trim_end();
-        let after_assign =
-            before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
+        let after_assign = ["=", "=>", "return", "&&", "||", "??", "?", ":"]
+            .iter()
+            .any(|t| before.ends_with(t));
         let in_parens =
             before.ends_with('(') && self.src[span.end as usize..].trim_start().starts_with(')');
 
         if !self.cfg.rules.jsx_props
             || self.is_frozen(span.start)
+            || self.has_tall_template(span)
             || !(after_assign || in_parens)
             || !(splits || self.is_multiline(span))
         {
@@ -495,14 +512,68 @@ impl<'s, 'c> Linter<'s, 'c> {
         );
     }
 
+    fn props_need_split(&self, it: &JSXOpeningElement) -> bool {
+        let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
+        let tall_prop = items.iter().flatten().any(|s| self.is_multiline(*s));
+
+        (items.len() > 1 || tall_prop) && !self.is_vertical(it.span, &items)
+    }
+
+    fn check_children_braces(&mut self, children: &[JSXChild]) {
+        for child in children {
+            if let JSXChild::ExpressionContainer(it) = child {
+                self.check_expression_braces(it);
+            }
+        }
+    }
+
+    fn check_expression_braces(&mut self, it: &JSXExpressionContainer) {
+        let (JSXExpression::LogicalExpression(_) | JSXExpression::ConditionalExpression(_)) =
+            &it.expression
+        else {
+            return;
+        };
+
+        let inner = &self.src[it.span.start as usize + 1..it.span.end as usize - 1];
+        let lead = &inner[..inner.len() - inner.trim_start().len()];
+        let trail = &inner[inner.trim_end().len()..];
+
+        if !self.cfg.rules.jsx_props
+            || self.is_frozen(it.span.start)
+            || self.has_tall_template(it.span)
+            || !self.is_multiline(it.span)
+            || (lead.contains('\n') && trail.contains('\n'))
+        {
+            return;
+        }
+
+        let line = self.lines.line(it.span.start);
+        let base = self.indent_of_line(line);
+        let indent = self.nested_indent(base, 1);
+        let fix = Edit {
+            start: it.span.start,
+            end: it.span.end,
+            text: format!(
+                "{{\n{indent}{}\n{base}}}",
+                reindent(inner.trim(), base.len(), indent.len())
+            ),
+        };
+
+        self.report(
+            "jsx-props",
+            it.span.start,
+            "multi-line JSX expression should put its braces on their own lines",
+            Some(fix),
+        );
+    }
+
     fn check_props(&mut self, it: &JSXOpeningElement) {
         let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
 
         if !self.cfg.rules.jsx_props
             || self.skip.contains(&it.span.start)
             || self.is_frozen(it.span.start)
-            || items.len() < 2
-            || self.is_vertical(it.span, &items)
+            || !self.props_need_split(it)
         {
             return;
         }
@@ -522,7 +593,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         self.report(
             "jsx-props",
             it.span.start,
-            "tag with 2+ props should list one prop per line",
+            "tag props should be listed one per line",
             fix,
         );
     }
@@ -538,7 +609,11 @@ impl<'s, 'c> Linter<'s, 'c> {
         let is_text = |c: &JSXChild| matches!(c, JSXChild::Text(t) if t.value.trim().is_empty());
         let real: Vec<&JSXChild> = children.iter().filter(|c| !is_text(c)).collect();
 
-        if !self.cfg.rules.jsx_child || real.len() != 1 || self.is_frozen(start) {
+        if !self.cfg.rules.jsx_child
+            || real.len() != 1
+            || self.is_frozen(start)
+            || self.has_tall_template(Span::new(open_end, close_start))
+        {
             return;
         }
 
@@ -621,15 +696,7 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
     fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
         let open = &it.opening_element;
-        let splits = open.attributes.len() > 1
-            && !self.is_vertical(
-                open.span,
-                &open
-                    .attributes
-                    .iter()
-                    .map(|a| Some(a.span()))
-                    .collect::<Vec<_>>(),
-            );
+        let splits = self.props_need_split(open);
 
         self.check_wrap(it.span, splits, Some(open.span.start));
 
@@ -637,6 +704,7 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
             self.check_single_child(it.span.start, open.span.end, close.span.start, &it.children);
         }
 
+        self.check_children_braces(&it.children);
         walk::walk_jsx_element(self, it);
     }
 
@@ -648,7 +716,16 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
             it.closing_fragment.span.start,
             &it.children,
         );
+        self.check_children_braces(&it.children);
         walk::walk_jsx_fragment(self, it);
+    }
+
+    fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
+        if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
+            self.check_expression_braces(c);
+        }
+
+        walk::walk_jsx_attribute(self, it);
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
@@ -714,5 +791,20 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         }
 
         walk::walk_array_pattern(self, it);
+    }
+}
+
+struct TemplateFinder<'l> {
+    lines: &'l LineIndex,
+    found: Vec<Span>,
+}
+
+impl<'a> Visit<'a> for TemplateFinder<'_> {
+    fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+        if self.lines.line(it.span.start) != self.lines.line(it.span.end - 1) {
+            self.found.push(it.span);
+        }
+
+        walk::walk_template_literal(self, it);
     }
 }

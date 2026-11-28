@@ -6,7 +6,7 @@ fn fixtures_fix_to_expected_and_are_idempotent() {
 
     std::fs::create_dir_all(&dir).unwrap();
 
-    for name in ["sample", "cases"] {
+    for name in ["sample", "cases", "jsx"] {
         let file = dir.join(format!("{name}.tsx"));
 
         std::fs::copy(format!("tests/fixtures/{name}.tsx"), &file).unwrap();
