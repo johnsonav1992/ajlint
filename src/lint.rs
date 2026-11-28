@@ -4,7 +4,6 @@ use oxc_ast::ast::*;
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::scope::ScopeFlags;
 
 #[derive(Debug, Clone)]
 pub struct Edit {
@@ -187,17 +186,6 @@ impl<'s, 'c> Linter<'s, 'c> {
         })
     }
 
-    fn contains_multiline_function(&self, stmt: &Statement) -> bool {
-        let mut finder = FnFinder {
-            lines: &self.lines,
-            found: false,
-        };
-
-        finder.visit_statement(stmt);
-
-        finder.found
-    }
-
     fn category(&self, stmt: &Statement) -> Category {
         let multiline = self.is_multiline(stmt.span());
 
@@ -226,9 +214,7 @@ impl<'s, 'c> Linter<'s, 'c> {
             _ => Category::Expr,
         };
 
-        let blocky = matches!(base, Category::Control | Category::Type) && multiline;
-
-        if blocky || self.contains_multiline_function(stmt) {
+        if multiline {
             Category::Block
         } else {
             base
@@ -464,35 +450,5 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         }
 
         walk::walk_array_pattern(self, it);
-    }
-}
-
-struct FnFinder<'l> {
-    lines: &'l LineIndex,
-    found: bool,
-}
-
-impl FnFinder<'_> {
-    fn check(&mut self, span: Span) {
-        if self.lines.line(span.start) != self.lines.line(span.end.saturating_sub(1)) {
-            self.found = true;
-        }
-    }
-}
-
-impl<'a> Visit<'a> for FnFinder<'_> {
-    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
-        self.check(it.span);
-        walk::walk_function(self, it, flags);
-    }
-
-    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        self.check(it.span);
-        walk::walk_arrow_function_expression(self, it);
-    }
-
-    fn visit_class(&mut self, it: &Class<'a>) {
-        self.check(it.span);
-        walk::walk_class(self, it);
     }
 }

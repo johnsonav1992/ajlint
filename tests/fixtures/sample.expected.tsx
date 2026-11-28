@@ -11,6 +11,7 @@ export function Widget({
     data,
     setData,
   ] = useState<any>(null);
+
   const opts = {
     method: 'GET',
     headers: {
@@ -18,11 +19,15 @@ export function Widget({
       b: 2,
     },
   };
+
   const list = [
     1,
     2,
     3,
   ];
+
+  const name = 'x';
+  const count = 2;
 
   useEffect(() => {
     const url = `/x/${id}`;
