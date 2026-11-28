@@ -421,10 +421,37 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_statements(self, it);
     }
 
+    fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
+        let open = &it.opening_element;
+        let splits = open.attributes.len() > 1
+            && !self.is_vertical(open.span, &open.attributes.iter().map(|a| Some(a.span())).collect::<Vec<_>>());
+        let line = self.lines.line(it.span.start);
+        let before = self.src[self.lines.line_start(line) as usize..it.span.start as usize].trim_end();
+        let after_assign = before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
+
+        if self.cfg.rules.jsx_props && after_assign && (splits || self.is_multiline(it.span)) {
+            let base = self.indent_of_line(line);
+            let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+            let text = &self.src[it.span.start as usize..it.span.end as usize];
+            let fix = Edit {
+                start: it.span.start,
+                end: it.span.end,
+                text: format!("(\n{inner}{}\n{base})", reindent(text, base.len(), inner.len())),
+            };
+
+            self.skip.insert(open.span.start);
+            self.report("jsx-props", it.span.start, "multi-line JSX should start on its own line inside ( )", Some(fix));
+        }
+
+        walk::walk_jsx_element(self, it);
+    }
+
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
         let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
 
-        if self.cfg.rules.jsx_props && items.len() > 1 && !self.is_vertical(it.span, &items) {
+        let skip = self.skip.contains(&it.span.start);
+
+        if self.cfg.rules.jsx_props && !skip && items.len() > 1 && !self.is_vertical(it.span, &items) {
             let head = it.type_arguments.as_ref().map_or(it.name.span().end, |t| t.span.end) - it.span.start;
             let tail = if self.src[..it.span.end as usize].ends_with("/>") { 2 } else { 1 };
             let fix = self.build_split_fix(it.span, &items, head, tail, false, false);
