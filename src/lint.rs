@@ -1,18 +1,17 @@
 use crate::config::Config;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
+use std::collections::HashSet;
 
-#[derive(Debug, Clone)]
 pub struct Edit {
     pub start: u32,
     pub end: u32,
     pub text: String,
 }
 
-#[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub rule: &'static str,
     pub offset: u32,
@@ -29,16 +28,10 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, source_type).parse();
 
-    if !ret.diagnostics.is_empty() {
-        let msg = ret
-            .diagnostics
-            .first()
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| "parse failed".into());
-
+    if let Some(d) = ret.diagnostics.first() {
         return LintResult {
             diagnostics: Vec::new(),
-            parse_error: Some(msg),
+            parse_error: Some(d.to_string()),
         };
     }
 
@@ -72,7 +65,11 @@ pub fn fix(source: &str, source_type: SourceType, cfg: &Config) -> (String, Lint
             return (text, result);
         }
 
-        let mut edits: Vec<Edit> = result.diagnostics.into_iter().filter_map(|d| d.fix).collect();
+        let mut edits: Vec<Edit> = result
+            .diagnostics
+            .into_iter()
+            .filter_map(|d| d.fix)
+            .collect();
 
         if edits.is_empty() {
             break;
@@ -83,9 +80,7 @@ pub fn fix(source: &str, source_type: SourceType, cfg: &Config) -> (String, Lint
         let mut accepted: Vec<Edit> = Vec::new();
 
         for edit in edits {
-            let overlaps = accepted.last().is_some_and(|prev| edit.start <= prev.end);
-
-            if !overlaps {
+            if !accepted.last().is_some_and(|prev| edit.start <= prev.end) {
                 accepted.push(edit);
             }
         }
@@ -129,10 +124,6 @@ impl LineIndex {
 
         (line + 1, (offset - self.starts[line]) as usize + 1)
     }
-
-    fn line_start(&self, line: usize) -> u32 {
-        self.starts[line]
-    }
 }
 
 struct Linter<'s, 'c> {
@@ -141,9 +132,9 @@ struct Linter<'s, 'c> {
     lines: LineIndex,
     comments: Vec<Span>,
     diagnostics: Vec<Diagnostic>,
-    skip: std::collections::HashSet<u32>,
-    param_patterns: std::collections::HashSet<u32>,
-    call_args: std::collections::HashSet<u32>,
+    skip: HashSet<u32>,
+    param_patterns: HashSet<u32>,
+    call_args: HashSet<u32>,
     frozen: Vec<Span>,
 }
 
@@ -160,7 +151,13 @@ enum Category {
 }
 
 impl<'s, 'c> Linter<'s, 'c> {
-    fn report(&mut self, rule: &'static str, offset: u32, message: impl Into<String>, fix: Option<Edit>) {
+    fn report(
+        &mut self,
+        rule: &'static str,
+        offset: u32,
+        message: impl Into<String>,
+        fix: Option<Edit>,
+    ) {
         self.diagnostics.push(Diagnostic {
             rule,
             offset,
@@ -173,36 +170,29 @@ impl<'s, 'c> Linter<'s, 'c> {
         self.lines.line(span.start) != self.lines.line(span.end.saturating_sub(1).max(span.start))
     }
 
-    fn indent_of_line(&self, line: usize) -> &'s str {
-        let start = self.lines.line_start(line) as usize;
-        let rest = &self.src[start..];
-        let len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    fn line_text(&self, line: usize) -> &'s str {
+        let start = self.lines.starts[line] as usize;
+        let end = self
+            .lines
+            .starts
+            .get(line + 1)
+            .map_or(self.src.len(), |&e| e as usize - 1);
 
-        &rest[..len]
+        &self.src[start..end]
     }
 
-    fn has_blank_line_between(&self, from_line: usize, to_line: usize) -> bool {
-        (from_line + 1..to_line).any(|l| {
-            let start = self.lines.line_start(l) as usize;
-            let end = self
-                .lines
-                .starts
-                .get(l + 1)
-                .map(|&e| e as usize)
-                .unwrap_or(self.src.len());
+    fn indent_of_line(&self, line: usize) -> &'s str {
+        let text = self.line_text(line);
 
-            self.src[start..end].trim().is_empty()
-        })
+        &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
     }
 
     fn category(&self, stmt: &Statement) -> Category {
-        let multiline = self.is_multiline(stmt.span());
-
         let base = match stmt {
             Statement::ImportDeclaration(_) => Category::Import,
-            Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_) | Statement::BlockStatement(_) => {
-                return Category::Block;
-            }
+            Statement::FunctionDeclaration(_)
+            | Statement::ClassDeclaration(_)
+            | Statement::BlockStatement(_) => Category::Block,
             Statement::IfStatement(_)
             | Statement::ForStatement(_)
             | Statement::ForInStatement(_)
@@ -219,17 +209,25 @@ impl<'s, 'c> Linter<'s, 'c> {
             Statement::TSTypeAliasDeclaration(_)
             | Statement::TSInterfaceDeclaration(_)
             | Statement::TSEnumDeclaration(_) => Category::Type,
-            Statement::VariableDeclaration(_) | Statement::ExportNamedDeclaration(_) => Category::Decl,
+            Statement::VariableDeclaration(_) | Statement::ExportNamedDeclaration(_) => {
+                Category::Decl
+            }
             Statement::ExpressionStatement(_) => {
                 let text = self.src[stmt.span().start as usize..].trim_start_matches("await ");
-                let assert = ["expect(", "expect.", "assert(", "assert."].iter().any(|p| text.starts_with(p));
+                let assert = ["expect(", "expect.", "assert(", "assert."]
+                    .iter()
+                    .any(|p| text.starts_with(p));
 
-                if assert { Category::Assert } else { Category::Expr }
+                if assert {
+                    Category::Assert
+                } else {
+                    Category::Expr
+                }
             }
             _ => Category::Expr,
         };
 
-        if multiline && base != Category::Assert {
+        if base != Category::Assert && self.is_multiline(stmt.span()) {
             Category::Block
         } else {
             base
@@ -243,18 +241,18 @@ impl<'s, 'c> Linter<'s, 'c> {
             let prev_line = self.lines.line(prev_end.saturating_sub(1));
             let cur_line = self.lines.line(cur.span().start);
 
-            if prev_line == cur_line || self.has_blank_line_between(prev_line, cur_line) {
+            if prev_line == cur_line
+                || (prev_line + 1..cur_line).any(|l| self.line_text(l).trim().is_empty())
+            {
                 continue;
             }
 
-            let is_return = matches!(cur, Statement::ReturnStatement(_));
-
-            let rule = if is_return {
+            let (rule, message) = if matches!(cur, Statement::ReturnStatement(_)) {
                 if !self.cfg.rules.blank_before_return {
                     continue;
                 }
 
-                "blank-before-return"
+                ("blank-before-return", "expected a blank line before return")
             } else {
                 if !self.cfg.rules.logical_spacing {
                     continue;
@@ -266,60 +264,38 @@ impl<'s, 'c> Linter<'s, 'c> {
                     continue;
                 }
 
-                "logical-spacing"
+                (
+                    "logical-spacing",
+                    "expected a blank line between logical steps",
+                )
             };
 
-            let nl = self.src[prev_end as usize..]
+            let fix = self.src[prev_end as usize..]
                 .find('\n')
-                .map(|i| prev_end + i as u32);
-
-            let message = if is_return {
-                "expected a blank line before return"
-            } else {
-                "expected a blank line between logical steps"
-            };
-
-            let fix = nl.map(|pos| Edit {
-                start: pos,
-                end: pos,
-                text: "\n".into(),
-            });
+                .map(|i| prev_end + i as u32)
+                .map(|pos| Edit {
+                    start: pos,
+                    end: pos,
+                    text: "\n".into(),
+                });
 
             self.report(rule, cur.span().start, message, fix);
         }
     }
 
-    fn line_text(&self, line: usize) -> &'s str {
-        let start = self.lines.line_start(line) as usize;
-        let end = self.lines.starts.get(line + 1).map(|&e| e as usize - 1).unwrap_or(self.src.len());
-
-        &self.src[start..end]
-    }
-
     fn is_guarded(&self, line: usize) -> bool {
         line > 0
-            && ["// @ts-expect-error", "// @ts-ignore", "// eslint-disable-next-line"]
-                .iter()
-                .any(|d| self.line_text(line - 1).trim_start().starts_with(d))
+            && [
+                "// @ts-expect-error",
+                "// @ts-ignore",
+                "// eslint-disable-next-line",
+            ]
+            .iter()
+            .any(|d| self.line_text(line - 1).trim_start().starts_with(d))
     }
 
     fn is_frozen(&self, pos: u32) -> bool {
         self.frozen.iter().any(|s| pos >= s.start && pos < s.end)
-    }
-
-    fn needs_split(&self, span: Span, items: &[Option<Span>]) -> bool {
-        let open_line = self.lines.line(span.start);
-
-        if !self.cfg.rules.multiline_collections
-            || self.skip.contains(&span.start)
-            || items.iter().flatten().count() < 2
-            || self.is_guarded(open_line)
-            || self.is_frozen(span.start)
-        {
-            return false;
-        }
-
-        !self.is_vertical(span, items)
     }
 
     fn is_vertical(&self, span: Span, items: &[Option<Span>]) -> bool {
@@ -336,13 +312,27 @@ impl<'s, 'c> Linter<'s, 'c> {
         self.lines.line(span.end - 1) != prev_line
     }
 
-    fn check_collection(&mut self, kind: &str, span: Span, items: &[Option<Span>], last_is_rest: bool) {
-        if !self.needs_split(span, items) {
+    fn check_collection(
+        &mut self,
+        kind: &str,
+        span: Span,
+        mut items: Vec<Option<Span>>,
+        rest: Option<Span>,
+    ) {
+        items.extend(rest.map(Some));
+
+        if !self.cfg.rules.multiline_collections
+            || self.skip.contains(&span.start)
+            || items.iter().flatten().count() < 2
+            || self.is_guarded(self.lines.line(span.start))
+            || self.is_frozen(span.start)
+            || self.is_vertical(span, &items)
+        {
             return;
         }
 
-        let trailing = self.cfg.options.trailing_comma && !last_is_rest;
-        let fix = self.build_split_fix(span, items, 1, 1, true, trailing);
+        let trailing = self.cfg.options.trailing_comma && rest.is_none();
+        let fix = self.build_split_fix(span, &items, 1, 1, true, trailing);
 
         self.report(
             "multiline-collections",
@@ -352,8 +342,21 @@ impl<'s, 'c> Linter<'s, 'c> {
         );
     }
 
-    fn build_split_fix(&self, span: Span, items: &[Option<Span>], head: u32, tail: u32, commas: bool, trailing: bool) -> Option<Edit> {
-        let inside_item = |c: &Span| items.iter().flatten().any(|i| c.start >= i.start && c.end <= i.end);
+    fn build_split_fix(
+        &self,
+        span: Span,
+        items: &[Option<Span>],
+        head: u32,
+        tail: u32,
+        commas: bool,
+        trailing: bool,
+    ) -> Option<Edit> {
+        let inside_item = |c: &Span| {
+            items
+                .iter()
+                .flatten()
+                .any(|i| c.start >= i.start && c.end <= i.end)
+        };
         let stray_comment = self
             .comments
             .iter()
@@ -364,9 +367,16 @@ impl<'s, 'c> Linter<'s, 'c> {
         }
 
         let base = self.indent_of_line(self.lines.line(span.start));
-        let levels = if self.param_patterns.contains(&span.start) { 2 } else { 1 };
+        let levels = if self.param_patterns.contains(&span.start) {
+            2
+        } else {
+            1
+        };
         let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent * levels));
-        let mut out = format!("{}\n", &self.src[span.start as usize..(span.start + head) as usize]);
+        let mut out = format!(
+            "{}\n",
+            &self.src[span.start as usize..(span.start + head) as usize]
+        );
 
         for (i, item) in items.iter().enumerate() {
             let part = match item {
@@ -378,17 +388,26 @@ impl<'s, 'c> Linter<'s, 'c> {
                     }
 
                     let item_line = self.lines.line(item.start);
-                    let starts_line = self.src[self.lines.line_start(item_line) as usize..item.start as usize]
+                    let starts_line = self.src
+                        [self.lines.starts[item_line] as usize..item.start as usize]
                         .trim()
                         .is_empty();
-                    let old_indent = if starts_line { self.indent_of_line(item_line) } else { base };
+                    let old_indent = if starts_line {
+                        self.indent_of_line(item_line)
+                    } else {
+                        base
+                    };
 
                     reindent(text, old_indent.len(), inner.len())
                 }
                 None => String::new(),
             };
             let last = i == items.len() - 1;
-            let comma = if commas && (!last || trailing) { "," } else { "" };
+            let comma = if commas && (!last || trailing) {
+                ","
+            } else {
+                ""
+            };
 
             out.push_str(&format!("{inner}{part}{comma}\n"));
         }
@@ -403,21 +422,31 @@ impl<'s, 'c> Linter<'s, 'c> {
         })
     }
 
-
     fn check_wrap(&mut self, span: Span, splits: bool, open: Option<u32>) {
         let line = self.lines.line(span.start);
-        let before = self.src[self.lines.line_start(line) as usize..span.start as usize].trim_end();
-        let after_assign = before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
-        let in_parens = before.ends_with('(') && self.src[span.end as usize..].trim_start().starts_with(')');
+        let before = self.src[self.lines.starts[line] as usize..span.start as usize].trim_end();
+        let after_assign =
+            before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
+        let in_parens =
+            before.ends_with('(') && self.src[span.end as usize..].trim_start().starts_with(')');
 
-        if !self.cfg.rules.jsx_props || self.is_frozen(span.start) || !(after_assign || in_parens) || !(splits || self.is_multiline(span)) {
+        if !self.cfg.rules.jsx_props
+            || self.is_frozen(span.start)
+            || !(after_assign || in_parens)
+            || !(splits || self.is_multiline(span))
+        {
             return;
         }
 
         let base = self.indent_of_line(line);
         let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
-        let text = reindent(&self.src[span.start as usize..span.end as usize], base.len(), inner.len());
-        let gap = self.src[span.end as usize..].len() - self.src[span.end as usize..].trim_start().len();
+        let text = reindent(
+            &self.src[span.start as usize..span.end as usize],
+            base.len(),
+            inner.len(),
+        );
+        let gap =
+            self.src[span.end as usize..].len() - self.src[span.end as usize..].trim_start().len();
         let is_arg = self.call_args.contains(&span.start) && self.cfg.options.trailing_comma;
         let comma = if is_arg { "," } else { "" };
         let fix = if in_parens {
@@ -438,10 +467,21 @@ impl<'s, 'c> Linter<'s, 'c> {
             self.skip.insert(open);
         }
 
-        self.report("jsx-props", span.start, "multi-line JSX should start on its own line", Some(fix));
+        self.report(
+            "jsx-props",
+            span.start,
+            "multi-line JSX should start on its own line",
+            Some(fix),
+        );
     }
 
-    fn check_single_child(&mut self, start: u32, open_end: u32, close_start: u32, children: &[JSXChild]) {
+    fn check_single_child(
+        &mut self,
+        start: u32,
+        open_end: u32,
+        close_start: u32,
+        children: &[JSXChild],
+    ) {
         let inner = &self.src[open_end as usize..close_start as usize];
         let is_text = |c: &JSXChild| matches!(c, JSXChild::Text(t) if t.value.trim().is_empty());
         let real: Vec<&JSXChild> = children.iter().filter(|c| !is_text(c)).collect();
@@ -461,16 +501,26 @@ impl<'s, 'c> Linter<'s, 'c> {
         let indent = format!("{base}{}", " ".repeat(self.cfg.options.indent));
         let child = inner.trim();
         let text_space = matches!(real[0], JSXChild::Text(_))
-            && ((!lead.is_empty() && !lead.contains('\n')) || (!trail.is_empty() && !trail.contains('\n')));
+            && ((!lead.is_empty() && !lead.contains('\n'))
+                || (!trail.is_empty() && !trail.contains('\n')));
         let child_line = self.lines.line(open_end + lead.len() as u32);
-        let old = if lead.contains('\n') { self.indent_of_line(child_line).len() } else { base.len() };
+        let old = if lead.contains('\n') {
+            self.indent_of_line(child_line).len()
+        } else {
+            base.len()
+        };
         let fix = (!text_space).then(|| Edit {
             start: open_end,
             end: close_start,
             text: format!("\n{indent}{}\n{base}", reindent(child, old, indent.len())),
         });
 
-        self.report("jsx-child", open_end, "a single JSX child goes on its own line", fix);
+        self.report(
+            "jsx-child",
+            open_end,
+            "a single JSX child goes on its own line",
+            fix,
+        );
     }
 }
 
@@ -508,10 +558,10 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let [arg] = it.arguments.as_slice() {
-            if matches!(arg, Argument::JSXElement(_) | Argument::JSXFragment(_)) {
-                self.call_args.insert(arg.span().start);
-            }
+        if let [arg] = it.arguments.as_slice()
+            && matches!(arg, Argument::JSXElement(_) | Argument::JSXFragment(_))
+        {
+            self.call_args.insert(arg.span().start);
         }
 
         walk::walk_call_expression(self, it);
@@ -520,7 +570,15 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
         let open = &it.opening_element;
         let splits = open.attributes.len() > 1
-            && !self.is_vertical(open.span, &open.attributes.iter().map(|a| Some(a.span())).collect::<Vec<_>>());
+            && !self.is_vertical(
+                open.span,
+                &open
+                    .attributes
+                    .iter()
+                    .map(|a| Some(a.span()))
+                    .collect::<Vec<_>>(),
+            );
+
         self.check_wrap(it.span, splits, Some(open.span.start));
 
         if let Some(close) = &it.closing_element {
@@ -532,21 +590,42 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
     fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
         self.check_wrap(it.span, false, None);
-        self.check_single_child(it.span.start, it.opening_fragment.span.end, it.closing_fragment.span.start, &it.children);
+        self.check_single_child(
+            it.span.start,
+            it.opening_fragment.span.end,
+            it.closing_fragment.span.start,
+            &it.children,
+        );
         walk::walk_jsx_fragment(self, it);
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
         let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
-
         let skip = self.skip.contains(&it.span.start) || self.is_frozen(it.span.start);
 
-        if self.cfg.rules.jsx_props && !skip && items.len() > 1 && !self.is_vertical(it.span, &items) {
-            let head = it.type_arguments.as_ref().map_or(it.name.span().end, |t| t.span.end) - it.span.start;
-            let tail = if self.src[..it.span.end as usize].ends_with("/>") { 2 } else { 1 };
+        if self.cfg.rules.jsx_props
+            && !skip
+            && items.len() > 1
+            && !self.is_vertical(it.span, &items)
+        {
+            let head = it
+                .type_arguments
+                .as_ref()
+                .map_or(it.name.span().end, |t| t.span.end)
+                - it.span.start;
+            let tail = if self.src[..it.span.end as usize].ends_with("/>") {
+                2
+            } else {
+                1
+            };
             let fix = self.build_split_fix(it.span, &items, head, tail, false, false);
 
-            self.report("jsx-props", it.span.start, "tag with 2+ props should list one prop per line", fix);
+            self.report(
+                "jsx-props",
+                it.span.start,
+                "tag with 2+ props should list one prop per line",
+                fix,
+            );
         }
 
         walk::walk_jsx_opening_element(self, it);
@@ -561,29 +640,33 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     }
 
     fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
-        let items: Vec<Option<Span>> = it
+        let items = it
             .elements
             .iter()
             .map(|e| (!matches!(e, ArrayExpressionElement::Elision(_))).then(|| e.span()))
             .collect();
 
-        self.check_collection("array", it.span, &items, false);
+        self.check_collection("array", it.span, items, None);
         walk::walk_array_expression(self, it);
     }
 
     fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
-        let items: Vec<Option<Span>> = it.properties.iter().map(|p| Some(p.span())).collect();
+        let items = it.properties.iter().map(|p| Some(p.span())).collect();
 
-        self.check_collection("object", it.span, &items, false);
+        self.check_collection("object", it.span, items, None);
         walk::walk_object_expression(self, it);
     }
 
     fn visit_object_pattern(&mut self, it: &ObjectPattern<'a>) {
         if self.cfg.options.include_destructuring {
-            let mut items: Vec<Option<Span>> = it.properties.iter().map(|p| Some(p.span)).collect();
+            let items = it.properties.iter().map(|p| Some(p.span)).collect();
 
-            items.extend(it.rest.as_ref().map(|r| Some(r.span)));
-            self.check_collection("destructured object", it.span, &items, it.rest.is_some());
+            self.check_collection(
+                "destructured object",
+                it.span,
+                items,
+                it.rest.as_ref().map(|r| r.span),
+            );
         }
 
         walk::walk_object_pattern(self, it);
@@ -591,10 +674,18 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
     fn visit_array_pattern(&mut self, it: &ArrayPattern<'a>) {
         if self.cfg.options.include_destructuring {
-            let mut items: Vec<Option<Span>> = it.elements.iter().map(|e| e.as_ref().map(|p| p.span())).collect();
+            let items = it
+                .elements
+                .iter()
+                .map(|e| e.as_ref().map(|p| p.span()))
+                .collect();
 
-            items.extend(it.rest.as_ref().map(|r| Some(r.span)));
-            self.check_collection("destructured array", it.span, &items, it.rest.is_some());
+            self.check_collection(
+                "destructured array",
+                it.span,
+                items,
+                it.rest.as_ref().map(|r| r.span),
+            );
         }
 
         walk::walk_array_pattern(self, it);

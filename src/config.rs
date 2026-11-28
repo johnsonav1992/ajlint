@@ -20,7 +20,7 @@ include = ["."]
 ignore = []
 "#;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Rules {
     pub blank_before_return: bool,
@@ -42,7 +42,7 @@ impl Default for Rules {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Options {
     pub indent: usize,
@@ -64,7 +64,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub rules: Rules,
@@ -82,8 +82,9 @@ impl Config {
 
             if candidate.is_file() {
                 let text = std::fs::read_to_string(&candidate).map_err(|e| e.to_string())?;
-                let mut cfg: Config = toml::from_str(&text)
-                    .map_err(|e| format!("{}: {}", candidate.display(), e))?;
+                let mut cfg: Config =
+                    toml::from_str(&text).map_err(|e| format!("{}: {}", candidate.display(), e))?;
+
                 cfg.root = Some(d.to_path_buf());
 
                 return Ok(cfg);

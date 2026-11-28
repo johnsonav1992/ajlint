@@ -3,13 +3,17 @@ mod lint;
 
 use clap::{Parser, Subcommand};
 use config::Config;
-use ignore::{overrides::OverrideBuilder, WalkBuilder};
+use ignore::{WalkBuilder, overrides::OverrideBuilder};
 use oxc_span::SourceType;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "ajlint", version, about = "A small, opinionated linter/fixer for JS/TS conventions")]
+#[command(
+    name = "ajlint",
+    version,
+    about = "A small, opinionated linter/fixer for JS/TS conventions"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -46,14 +50,13 @@ fn main() -> ExitCode {
         }
     };
 
+    let root = cfg.root.clone().unwrap_or_else(|| cwd.clone());
     let paths = if paths.is_empty() {
-        let root = cfg.root.clone().unwrap_or_else(|| cwd.clone());
-
         cfg.options.include.iter().map(|p| root.join(p)).collect()
     } else {
         paths
     };
-    let files = collect_files(&paths, &cfg, &cwd);
+    let files = collect_files(&paths, &cfg.options.ignore, &root);
     let mut remaining = 0;
     let mut fixed_files = 0;
     let mut errors = 0;
@@ -67,7 +70,11 @@ fn main() -> ExitCode {
             continue;
         };
 
-        let display = file.strip_prefix(&cwd).unwrap_or(file).display().to_string();
+        let display = file
+            .strip_prefix(&cwd)
+            .unwrap_or(file)
+            .display()
+            .to_string();
 
         let result = if write {
             let (output, result) = lint::fix(&source, source_type, &cfg);
@@ -98,7 +105,10 @@ fn main() -> ExitCode {
     }
 
     if remaining > 0 {
-        println!("ajlint: {remaining} problem(s) in {} file(s) checked", files.len());
+        println!(
+            "ajlint: {remaining} problem(s) in {} file(s) checked",
+            files.len()
+        );
     }
 
     if remaining > 0 || errors > 0 {
@@ -116,7 +126,7 @@ fn report(display: &str, source: &str, result: &lint::LintResult) -> Result<usiz
     }
 
     let index = lint::LineIndex::new(source);
-    let mut diags: Vec<&lint::Diagnostic> = result.diagnostics.iter().collect();
+    let mut diags: Vec<_> = result.diagnostics.iter().collect();
 
     diags.sort_by_key(|d| d.offset);
 
@@ -130,15 +140,19 @@ fn report(display: &str, source: &str, result: &lint::LintResult) -> Result<usiz
     Ok(diags.len())
 }
 
-fn collect_files(paths: &[PathBuf], cfg: &Config, cwd: &Path) -> Vec<PathBuf> {
-    let root = cfg.root.clone().unwrap_or_else(|| cwd.to_path_buf());
-    let mut overrides = OverrideBuilder::new(&root);
+fn collect_files(paths: &[PathBuf], ignore: &[String], root: &Path) -> Vec<PathBuf> {
+    let mut overrides = OverrideBuilder::new(root);
 
-    for pattern in ["!**/node_modules/**", "!**/dist/**", "!**/build/**", "!**/*.min.js"] {
+    for pattern in [
+        "!**/node_modules/**",
+        "!**/dist/**",
+        "!**/build/**",
+        "!**/*.min.js",
+    ] {
         overrides.add(pattern).ok();
     }
 
-    for pattern in &cfg.options.ignore {
+    for pattern in ignore {
         overrides.add(&format!("!{pattern}")).ok();
     }
 
