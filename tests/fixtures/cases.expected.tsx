@@ -142,3 +142,20 @@ const frag = (
 );
 
 const spaced = <b> keep space</b>;
+
+render(
+  <Widget
+    id="1"
+    tags={tags}
+  />,
+);
+
+const grouped = (
+  <Box
+    a={1}
+    b={2}
+  />
+);
+
+// @ts-expect-error legacy props
+const guardedJsx = <Old a={1} b={2}><span /></Old>;

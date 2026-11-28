@@ -50,6 +50,8 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
         diagnostics: Vec::new(),
         skip: Default::default(),
         param_patterns: Default::default(),
+        call_args: Default::default(),
+        frozen: Vec::new(),
     };
 
     linter.visit_program(&ret.program);
@@ -141,6 +143,8 @@ struct Linter<'s, 'c> {
     diagnostics: Vec<Diagnostic>,
     skip: std::collections::HashSet<u32>,
     param_patterns: std::collections::HashSet<u32>,
+    call_args: std::collections::HashSet<u32>,
+    frozen: Vec<Span>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -299,6 +303,10 @@ impl<'s, 'c> Linter<'s, 'c> {
                 .any(|d| self.line_text(line - 1).trim_start().starts_with(d))
     }
 
+    fn is_frozen(&self, pos: u32) -> bool {
+        self.frozen.iter().any(|s| pos >= s.start && pos < s.end)
+    }
+
     fn needs_split(&self, span: Span, items: &[Option<Span>]) -> bool {
         let open_line = self.lines.line(span.start);
 
@@ -306,6 +314,7 @@ impl<'s, 'c> Linter<'s, 'c> {
             || self.skip.contains(&span.start)
             || items.iter().flatten().count() < 2
             || self.is_guarded(open_line)
+            || self.is_frozen(span.start)
         {
             return false;
         }
@@ -399,23 +408,37 @@ impl<'s, 'c> Linter<'s, 'c> {
         let line = self.lines.line(span.start);
         let before = self.src[self.lines.line_start(line) as usize..span.start as usize].trim_end();
         let after_assign = before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
+        let in_parens = before.ends_with('(') && self.src[span.end as usize..].trim_start().starts_with(')');
 
-        if self.cfg.rules.jsx_props && after_assign && (splits || self.is_multiline(span)) {
-            let base = self.indent_of_line(line);
-            let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
-            let text = &self.src[span.start as usize..span.end as usize];
-            let fix = Edit {
+        if !self.cfg.rules.jsx_props || self.is_frozen(span.start) || !(after_assign || in_parens) || !(splits || self.is_multiline(span)) {
+            return;
+        }
+
+        let base = self.indent_of_line(line);
+        let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+        let text = reindent(&self.src[span.start as usize..span.end as usize], base.len(), inner.len());
+        let gap = self.src[span.end as usize..].len() - self.src[span.end as usize..].trim_start().len();
+        let is_arg = self.call_args.contains(&span.start) && self.cfg.options.trailing_comma;
+        let comma = if is_arg { "," } else { "" };
+        let fix = if in_parens {
+            Edit {
+                start: span.start,
+                end: span.end + gap as u32,
+                text: format!("\n{inner}{text}{comma}\n{base}"),
+            }
+        } else {
+            Edit {
                 start: span.start,
                 end: span.end,
-                text: format!("(\n{inner}{}\n{base})", reindent(text, base.len(), inner.len())),
-            };
-
-            if let Some(open) = open {
-                self.skip.insert(open);
+                text: format!("(\n{inner}{text}\n{base})"),
             }
+        };
 
-            self.report("jsx-props", span.start, "multi-line JSX should start on its own line inside ( )", Some(fix));
+        if let Some(open) = open {
+            self.skip.insert(open);
         }
+
+        self.report("jsx-props", span.start, "multi-line JSX should start on its own line", Some(fix));
     }
 
     fn check_single_child(&mut self, start: u32, open_end: u32, close_start: u32, children: &[JSXChild]) {
@@ -423,7 +446,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         let is_text = |c: &JSXChild| matches!(c, JSXChild::Text(t) if t.value.trim().is_empty());
         let real: Vec<&JSXChild> = children.iter().filter(|c| !is_text(c)).collect();
 
-        if !self.cfg.rules.jsx_child || real.len() != 1 {
+        if !self.cfg.rules.jsx_child || real.len() != 1 || self.is_frozen(start) {
             return;
         }
 
@@ -474,8 +497,24 @@ fn reindent(text: &str, old: usize, new: usize) -> String {
 
 impl<'a> Visit<'a> for Linter<'_, '_> {
     fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        for stmt in it {
+            if self.is_guarded(self.lines.line(stmt.span().start)) {
+                self.frozen.push(stmt.span());
+            }
+        }
+
         self.check_spacing(it);
         walk::walk_statements(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let [arg] = it.arguments.as_slice() {
+            if matches!(arg, Argument::JSXElement(_) | Argument::JSXFragment(_)) {
+                self.call_args.insert(arg.span().start);
+            }
+        }
+
+        walk::walk_call_expression(self, it);
     }
 
     fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
@@ -500,7 +539,7 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
         let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
 
-        let skip = self.skip.contains(&it.span.start);
+        let skip = self.skip.contains(&it.span.start) || self.is_frozen(it.span.start);
 
         if self.cfg.rules.jsx_props && !skip && items.len() > 1 && !self.is_vertical(it.span, &items) {
             let head = it.type_arguments.as_ref().map_or(it.name.span().end, |t| t.span.end) - it.span.start;
