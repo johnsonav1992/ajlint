@@ -522,17 +522,21 @@ impl<'s, 'c> Linter<'s, 'c> {
     fn check_children_braces(&mut self, children: &[JSXChild]) {
         for child in children {
             if let JSXChild::ExpressionContainer(it) = child {
-                self.check_expression_braces(it);
+                self.check_expression_braces(it, false);
             }
         }
     }
 
-    fn check_expression_braces(&mut self, it: &JSXExpressionContainer) {
-        let (JSXExpression::LogicalExpression(_) | JSXExpression::ConditionalExpression(_)) =
-            &it.expression
-        else {
-            return;
+    fn check_expression_braces(&mut self, it: &JSXExpressionContainer, in_prop: bool) {
+        let eligible = match &it.expression {
+            JSXExpression::LogicalExpression(_) | JSXExpression::ConditionalExpression(_) => true,
+            JSXExpression::CallExpression(_) => in_prop,
+            _ => false,
         };
+
+        if !eligible {
+            return;
+        }
 
         let inner = &self.src[it.span.start as usize + 1..it.span.end as usize - 1];
         let lead = &inner[..inner.len() - inner.trim_start().len()];
@@ -722,7 +726,7 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
         if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
-            self.check_expression_braces(c);
+            self.check_expression_braces(c, true);
         }
 
         walk::walk_jsx_attribute(self, it);

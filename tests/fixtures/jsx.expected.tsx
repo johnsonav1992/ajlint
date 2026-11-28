@@ -2,10 +2,12 @@ function Card() {
   return (
     <section>
       <div
-        mix={css({
-          padding: `${theme.space[3.5]} ${theme.space[6]}`,
-          borderTop: `1px solid ${theme.color.border.subtle}`,
-        })}
+        mix={
+          css({
+            padding: `${theme.space[3.5]} ${theme.space[6]}`,
+            borderTop: `1px solid ${theme.color.border.subtle}`,
+          })
+        }
       >
         {footer}
       </div>
