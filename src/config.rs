@@ -20,7 +20,7 @@ include = ["."]
 ignore = []
 "#;
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Rules {
     pub blank_before_return: bool,
@@ -42,7 +42,7 @@ impl Default for Rules {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Options {
     pub indent: usize,
@@ -94,5 +94,19 @@ impl Config {
         }
 
         Ok(Config::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_toml_matches_built_in_defaults() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        let defaults = Config::default();
+
+        assert_eq!(cfg.rules, defaults.rules);
+        assert_eq!(cfg.options, defaults.options);
     }
 }

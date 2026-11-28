@@ -65,7 +65,7 @@ pub fn fix(source: &str, source_type: SourceType, cfg: &Config) -> (String, Lint
             return (text, result);
         }
 
-        let mut edits: Vec<Edit> = result
+        let edits: Vec<Edit> = result
             .diagnostics
             .into_iter()
             .filter_map(|d| d.fix)
@@ -75,24 +75,28 @@ pub fn fix(source: &str, source_type: SourceType, cfg: &Config) -> (String, Lint
             break;
         }
 
-        edits.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
-
-        let mut accepted: Vec<Edit> = Vec::new();
-
-        for edit in edits {
-            if !accepted.last().is_some_and(|prev| edit.start <= prev.end) {
-                accepted.push(edit);
-            }
-        }
-
-        for edit in accepted.iter().rev() {
-            text.replace_range(edit.start as usize..edit.end as usize, &edit.text);
-        }
+        apply_edits(&mut text, edits);
     }
 
     let result = lint(&text, source_type, cfg);
 
     (text, result)
+}
+
+fn apply_edits(text: &mut String, mut edits: Vec<Edit>) {
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+
+    let mut accepted: Vec<Edit> = Vec::new();
+
+    for edit in edits {
+        if !accepted.last().is_some_and(|prev| edit.start <= prev.end) {
+            accepted.push(edit);
+        }
+    }
+
+    for edit in accepted.iter().rev() {
+        text.replace_range(edit.start as usize..edit.end as usize, &edit.text);
+    }
 }
 
 pub struct LineIndex {
@@ -166,8 +170,16 @@ impl<'s, 'c> Linter<'s, 'c> {
         });
     }
 
+    fn last_line(&self, span: Span) -> usize {
+        self.lines.line(span.end.saturating_sub(1).max(span.start))
+    }
+
     fn is_multiline(&self, span: Span) -> bool {
-        self.lines.line(span.start) != self.lines.line(span.end.saturating_sub(1).max(span.start))
+        self.lines.line(span.start) != self.last_line(span)
+    }
+
+    fn nested_indent(&self, base: &str, levels: usize) -> String {
+        format!("{base}{}", " ".repeat(self.cfg.options.indent * levels))
     }
 
     fn line_text(&self, line: usize) -> &'s str {
@@ -212,18 +224,7 @@ impl<'s, 'c> Linter<'s, 'c> {
             Statement::VariableDeclaration(_) | Statement::ExportNamedDeclaration(_) => {
                 Category::Decl
             }
-            Statement::ExpressionStatement(_) => {
-                let text = self.src[stmt.span().start as usize..].trim_start_matches("await ");
-                let assert = ["expect(", "expect.", "assert(", "assert."]
-                    .iter()
-                    .any(|p| text.starts_with(p));
-
-                if assert {
-                    Category::Assert
-                } else {
-                    Category::Expr
-                }
-            }
+            Statement::ExpressionStatement(_) if self.is_assertion(stmt) => Category::Assert,
             _ => Category::Expr,
         };
 
@@ -232,6 +233,43 @@ impl<'s, 'c> Linter<'s, 'c> {
         } else {
             base
         }
+    }
+
+    fn is_assertion(&self, stmt: &Statement) -> bool {
+        let text = self.src[stmt.span().start as usize..].trim_start_matches("await ");
+
+        ["expect(", "expect.", "assert(", "assert."]
+            .iter()
+            .any(|p| text.starts_with(p))
+    }
+
+    fn spacing_rule(
+        &self,
+        prev: &Statement,
+        cur: &Statement,
+    ) -> Option<(&'static str, &'static str)> {
+        if matches!(cur, Statement::ReturnStatement(_)) {
+            return self
+                .cfg
+                .rules
+                .blank_before_return
+                .then_some(("blank-before-return", "expected a blank line before return"));
+        }
+
+        if !self.cfg.rules.logical_spacing {
+            return None;
+        }
+
+        let (a, b) = (self.category(prev), self.category(cur));
+
+        if a != Category::Block && b != Category::Block && a == b {
+            return None;
+        }
+
+        Some((
+            "logical-spacing",
+            "expected a blank line between logical steps",
+        ))
     }
 
     fn check_spacing(&mut self, stmts: &[Statement]) {
@@ -247,27 +285,8 @@ impl<'s, 'c> Linter<'s, 'c> {
                 continue;
             }
 
-            let (rule, message) = if matches!(cur, Statement::ReturnStatement(_)) {
-                if !self.cfg.rules.blank_before_return {
-                    continue;
-                }
-
-                ("blank-before-return", "expected a blank line before return")
-            } else {
-                if !self.cfg.rules.logical_spacing {
-                    continue;
-                }
-
-                let (a, b) = (self.category(prev), self.category(cur));
-
-                if a != Category::Block && b != Category::Block && a == b {
-                    continue;
-                }
-
-                (
-                    "logical-spacing",
-                    "expected a blank line between logical steps",
-                )
+            let Some((rule, message)) = self.spacing_rule(prev, cur) else {
+                continue;
             };
 
             let fix = self.src[prev_end as usize..]
@@ -306,7 +325,7 @@ impl<'s, 'c> Linter<'s, 'c> {
                 return false;
             }
 
-            prev_line = self.lines.line(item.end.saturating_sub(1).max(item.start));
+            prev_line = self.last_line(*item);
         }
 
         self.lines.line(span.end - 1) != prev_line
@@ -372,7 +391,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         } else {
             1
         };
-        let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent * levels));
+        let inner = self.nested_indent(base, levels);
         let mut out = format!(
             "{}\n",
             &self.src[span.start as usize..(span.start + head) as usize]
@@ -380,26 +399,7 @@ impl<'s, 'c> Linter<'s, 'c> {
 
         for (i, item) in items.iter().enumerate() {
             let part = match item {
-                Some(item) => {
-                    let text = &self.src[item.start as usize..item.end as usize];
-
-                    if text.contains('`') && text.contains('\n') {
-                        return None;
-                    }
-
-                    let item_line = self.lines.line(item.start);
-                    let starts_line = self.src
-                        [self.lines.starts[item_line] as usize..item.start as usize]
-                        .trim()
-                        .is_empty();
-                    let old_indent = if starts_line {
-                        self.indent_of_line(item_line)
-                    } else {
-                        base
-                    };
-
-                    reindent(text, old_indent.len(), inner.len())
-                }
+                Some(item) => self.moved_item_text(*item, base, &inner)?,
                 None => String::new(),
             };
             let last = i == items.len() - 1;
@@ -422,6 +422,26 @@ impl<'s, 'c> Linter<'s, 'c> {
         })
     }
 
+    fn moved_item_text(&self, item: Span, base: &str, inner: &str) -> Option<String> {
+        let text = &self.src[item.start as usize..item.end as usize];
+
+        if text.contains('`') && text.contains('\n') {
+            return None;
+        }
+
+        let item_line = self.lines.line(item.start);
+        let starts_line = self.src[self.lines.starts[item_line] as usize..item.start as usize]
+            .trim()
+            .is_empty();
+        let old_indent = if starts_line {
+            self.indent_of_line(item_line)
+        } else {
+            base
+        };
+
+        Some(reindent(text, old_indent.len(), inner.len()))
+    }
+
     fn check_wrap(&mut self, span: Span, splits: bool, open: Option<u32>) {
         let line = self.lines.line(span.start);
         let before = self.src[self.lines.starts[line] as usize..span.start as usize].trim_end();
@@ -439,7 +459,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         }
 
         let base = self.indent_of_line(line);
-        let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+        let inner = self.nested_indent(base, 1);
         let text = reindent(
             &self.src[span.start as usize..span.end as usize],
             base.len(),
@@ -475,6 +495,38 @@ impl<'s, 'c> Linter<'s, 'c> {
         );
     }
 
+    fn check_props(&mut self, it: &JSXOpeningElement) {
+        let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
+
+        if !self.cfg.rules.jsx_props
+            || self.skip.contains(&it.span.start)
+            || self.is_frozen(it.span.start)
+            || items.len() < 2
+            || self.is_vertical(it.span, &items)
+        {
+            return;
+        }
+
+        let head = it
+            .type_arguments
+            .as_ref()
+            .map_or(it.name.span().end, |t| t.span.end)
+            - it.span.start;
+        let tail = if self.src[..it.span.end as usize].ends_with("/>") {
+            2
+        } else {
+            1
+        };
+        let fix = self.build_split_fix(it.span, &items, head, tail, false, false);
+
+        self.report(
+            "jsx-props",
+            it.span.start,
+            "tag with 2+ props should list one prop per line",
+            fix,
+        );
+    }
+
     fn check_single_child(
         &mut self,
         start: u32,
@@ -498,7 +550,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         }
 
         let base = self.indent_of_line(self.lines.line(start));
-        let indent = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+        let indent = self.nested_indent(base, 1);
         let child = inner.trim();
         let text_space = matches!(real[0], JSXChild::Text(_))
             && ((!lead.is_empty() && !lead.contains('\n'))
@@ -600,34 +652,7 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
-        let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
-        let skip = self.skip.contains(&it.span.start) || self.is_frozen(it.span.start);
-
-        if self.cfg.rules.jsx_props
-            && !skip
-            && items.len() > 1
-            && !self.is_vertical(it.span, &items)
-        {
-            let head = it
-                .type_arguments
-                .as_ref()
-                .map_or(it.name.span().end, |t| t.span.end)
-                - it.span.start;
-            let tail = if self.src[..it.span.end as usize].ends_with("/>") {
-                2
-            } else {
-                1
-            };
-            let fix = self.build_split_fix(it.span, &items, head, tail, false, false);
-
-            self.report(
-                "jsx-props",
-                it.span.start,
-                "tag with 2+ props should list one prop per line",
-                fix,
-            );
-        }
-
+        self.check_props(it);
         walk::walk_jsx_opening_element(self, it);
     }
 

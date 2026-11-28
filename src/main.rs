@@ -57,61 +57,71 @@ fn main() -> ExitCode {
         paths
     };
     let files = collect_files(&paths, &cfg.options.ignore, &root);
-    let mut remaining = 0;
-    let mut fixed_files = 0;
-    let mut errors = 0;
+    let mut tally = Tally::default();
 
     for file in &files {
-        let Ok(source) = std::fs::read_to_string(file) else {
-            continue;
-        };
+        process_file(file, &cwd, &cfg, write, &mut tally);
+    }
 
-        let Ok(source_type) = SourceType::from_path(file) else {
-            continue;
-        };
+    summarize(&tally, write, files.len())
+}
 
-        let display = file
-            .strip_prefix(&cwd)
-            .unwrap_or(file)
-            .display()
-            .to_string();
+#[derive(Default)]
+struct Tally {
+    remaining: usize,
+    fixed_files: usize,
+    errors: usize,
+}
 
-        let result = if write {
-            let (output, result) = lint::fix(&source, source_type, &cfg);
+fn process_file(file: &Path, cwd: &Path, cfg: &Config, write: bool, tally: &mut Tally) {
+    let Ok(source) = std::fs::read_to_string(file) else {
+        return;
+    };
 
-            if output != source {
-                if let Err(e) = std::fs::write(file, &output) {
-                    eprintln!("{display}: could not write: {e}");
-                    errors += 1;
-                    continue;
-                }
+    let Ok(source_type) = SourceType::from_path(file) else {
+        return;
+    };
 
-                fixed_files += 1;
+    let display = file.strip_prefix(cwd).unwrap_or(file).display().to_string();
+
+    let result = if write {
+        let (output, result) = lint::fix(&source, source_type, cfg);
+
+        if output != source {
+            if let Err(e) = std::fs::write(file, &output) {
+                eprintln!("{display}: could not write: {e}");
+                tally.errors += 1;
+
+                return;
             }
 
-            report(&display, &output, &result)
-        } else {
-            report(&display, &source, &lint::lint(&source, source_type, &cfg))
-        };
-
-        match result {
-            Ok(n) => remaining += n,
-            Err(()) => errors += 1,
+            tally.fixed_files += 1;
         }
+
+        report(&display, &output, &result)
+    } else {
+        report(&display, &source, &lint::lint(&source, source_type, cfg))
+    };
+
+    match result {
+        Ok(n) => tally.remaining += n,
+        Err(()) => tally.errors += 1,
+    }
+}
+
+fn summarize(tally: &Tally, write: bool, checked: usize) -> ExitCode {
+    if write && tally.fixed_files > 0 {
+        println!("ajlint: fixed {} file(s)", tally.fixed_files);
     }
 
-    if write && fixed_files > 0 {
-        println!("ajlint: fixed {fixed_files} file(s)");
-    }
-
-    if remaining > 0 {
+    if tally.remaining > 0 {
         println!(
-            "ajlint: {remaining} problem(s) in {} file(s) checked",
-            files.len()
+            "ajlint: {} problem(s) in {checked} file(s) checked",
+            tally.remaining
         );
     }
 
-    if remaining > 0 || errors > 0 {
+    if tally.remaining > 0 || tally.errors > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
