@@ -1,0 +1,91 @@
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub const FILE_NAME: &str = "ajlint.toml";
+
+pub const DEFAULT_TOML: &str = r#"# ajlint config: https://github.com/johnsonav1992/ajlint
+
+[rules]
+no-any = true
+blank-before-return = true
+multiline-collections = true
+logical-spacing = true
+
+[options]
+indent = 2
+trailing-comma = true
+include-destructuring = true
+ignore = []
+"#;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Rules {
+    pub no_any: bool,
+    pub blank_before_return: bool,
+    pub multiline_collections: bool,
+    pub logical_spacing: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            no_any: true,
+            blank_before_return: true,
+            multiline_collections: true,
+            logical_spacing: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Options {
+    pub indent: usize,
+    pub trailing_comma: bool,
+    pub include_destructuring: bool,
+    pub ignore: Vec<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            indent: 2,
+            trailing_comma: true,
+            include_destructuring: true,
+            ignore: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub rules: Rules,
+    pub options: Options,
+    #[serde(skip)]
+    pub root: Option<PathBuf>,
+}
+
+impl Config {
+    pub fn discover(start: &Path) -> Result<Config, String> {
+        let mut dir = Some(start);
+
+        while let Some(d) = dir {
+            let candidate = d.join(FILE_NAME);
+
+            if candidate.is_file() {
+                let text = std::fs::read_to_string(&candidate).map_err(|e| e.to_string())?;
+                let mut cfg: Config = toml::from_str(&text)
+                    .map_err(|e| format!("{}: {}", candidate.display(), e))?;
+                cfg.root = Some(d.to_path_buf());
+
+                return Ok(cfg);
+            }
+
+            dir = d.parent();
+        }
+
+        Ok(Config::default())
+    }
+}

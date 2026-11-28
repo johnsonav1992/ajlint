@@ -1,0 +1,13 @@
+{
+  "name": "ajlint",
+  "version": "0.1.0",
+  "description": "Small, opinionated JS/TS linter + fixer for AJ's conventions",
+  "license": "MIT",
+  "repository": "github:johnsonav1992/ajlint",
+  "bin": {
+    "ajlint": "bin/ajlint.js"
+  },
+  "files": [
+    "bin"
+  ]
+}

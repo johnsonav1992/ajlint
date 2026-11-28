@@ -1,0 +1,56 @@
+# ajlint
+
+A small, fast linter and fixer for JS/TS, built in Rust on the `oxc` parser. It enforces AJ's conventions.
+
+## Rules
+
+| Rule | Fix | What it wants |
+| --- | --- | --- |
+| `no-any` | report only | no `any` type |
+| `blank-before-return` | auto | a blank line before `return` (unless it's first in the block) |
+| `multiline-collections` | auto | arrays/objects (and destructuring) with 2+ entries listed one per line |
+| `logical-spacing` | auto | blank lines between logical chunks: around multi-line blocks (`if`/`for`/`try`/functions/callbacks), and when the kind of statement changes (imports → types → declarations → calls → control flow) |
+
+Consecutive statements of the same kind (a run of `const`s, a run of calls) stay together.
+
+## Use in a project
+
+```sh
+npm i -D ajlint
+npx ajlint check        # report, exit 1 if problems
+npx ajlint fix          # auto-fix, then report what's left
+npx ajlint fix src/a.ts # specific files/dirs
+npx ajlint init         # write ajlint.toml
+```
+
+Add to `package.json` scripts: `"lint:aj": "ajlint fix"`.
+
+For agents (paste into CLAUDE.md / AGENTS.md):
+
+> After editing JS/TS files, run `npx ajlint fix <changed files>` and resolve any remaining reported problems.
+
+## Config (`ajlint.toml`, optional)
+
+```toml
+[rules]
+no-any = true
+blank-before-return = true
+multiline-collections = true
+logical-spacing = true
+
+[options]
+indent = 2
+trailing-comma = true
+include-destructuring = true
+ignore = ["src/generated/**"]
+```
+
+`node_modules`, `dist`, `build`, and `.gitignore`d files are skipped.
+
+## Prettier
+
+Prettier collapses short arrays back onto one line. Run `ajlint fix` *after* Prettier, or drop Prettier for those files.
+
+## Release
+
+Tag `vX.Y.Z` and push the tag. GitHub Actions builds macOS, Linux, and Windows binaries and publishes to npm (needs an `NPM_TOKEN` secret).
