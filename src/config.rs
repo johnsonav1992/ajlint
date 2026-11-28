@@ -14,6 +14,7 @@ logical-spacing = true
 indent = 2
 trailing-comma = true
 include-destructuring = true
+include = ["."]
 ignore = []
 "#;
 
@@ -41,6 +42,7 @@ pub struct Options {
     pub indent: usize,
     pub trailing_comma: bool,
     pub include_destructuring: bool,
+    pub include: Vec<String>,
     pub ignore: Vec<String>,
 }
 
@@ -50,6 +52,7 @@ impl Default for Options {
             indent: 2,
             trailing_comma: true,
             include_destructuring: true,
+            include: vec![".".into()],
             ignore: Vec::new(),
         }
     }

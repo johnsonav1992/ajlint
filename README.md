@@ -40,7 +40,8 @@ logical-spacing = true
 indent = 2
 trailing-comma = true
 include-destructuring = true
-ignore = ["src/generated/**"]
+include = ["src", "app/routes"]   # used when no paths are passed
+ignore = ["src/generated/**"]   # gitignore-style globs
 ```
 
 `node_modules`, `dist`, `build`, and `.gitignore`d files are skipped.

@@ -46,7 +46,13 @@ fn main() -> ExitCode {
         }
     };
 
-    let paths = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths };
+    let paths = if paths.is_empty() {
+        let root = cfg.root.clone().unwrap_or_else(|| cwd.clone());
+
+        cfg.options.include.iter().map(|p| root.join(p)).collect()
+    } else {
+        paths
+    };
     let files = collect_files(&paths, &cfg, &cwd);
     let mut remaining = 0;
     let mut fixed_files = 0;
