@@ -45,5 +45,9 @@ export function Widget(
 
   const total = list.reduce((a, b) => a + b, 0);
 
-  return <div>{total}</div>;
+  return (
+    <div>
+      {total}
+    </div>
+  );
 }

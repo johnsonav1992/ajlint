@@ -392,6 +392,60 @@ impl<'s, 'c> Linter<'s, 'c> {
     }
 
 
+    fn check_wrap(&mut self, span: Span, splits: bool, open: Option<u32>) {
+        let line = self.lines.line(span.start);
+        let before = self.src[self.lines.line_start(line) as usize..span.start as usize].trim_end();
+        let after_assign = before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
+
+        if self.cfg.rules.jsx_props && after_assign && (splits || self.is_multiline(span)) {
+            let base = self.indent_of_line(line);
+            let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+            let text = &self.src[span.start as usize..span.end as usize];
+            let fix = Edit {
+                start: span.start,
+                end: span.end,
+                text: format!("(\n{inner}{}\n{base})", reindent(text, base.len(), inner.len())),
+            };
+
+            if let Some(open) = open {
+                self.skip.insert(open);
+            }
+
+            self.report("jsx-props", span.start, "multi-line JSX should start on its own line inside ( )", Some(fix));
+        }
+    }
+
+    fn check_single_child(&mut self, start: u32, open_end: u32, close_start: u32, children: &[JSXChild]) {
+        let inner = &self.src[open_end as usize..close_start as usize];
+        let is_text = |c: &JSXChild| matches!(c, JSXChild::Text(t) if t.value.trim().is_empty());
+        let real: Vec<&JSXChild> = children.iter().filter(|c| !is_text(c)).collect();
+
+        if !self.cfg.rules.jsx_child || real.len() != 1 {
+            return;
+        }
+
+        let lead = &inner[..inner.len() - inner.trim_start().len()];
+        let trail = &inner[inner.trim_end().len()..];
+
+        if lead.contains('\n') && trail.contains('\n') {
+            return;
+        }
+
+        let base = self.indent_of_line(self.lines.line(start));
+        let indent = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+        let child = inner.trim();
+        let text_space = matches!(real[0], JSXChild::Text(_))
+            && ((!lead.is_empty() && !lead.contains('\n')) || (!trail.is_empty() && !trail.contains('\n')));
+        let child_line = self.lines.line(open_end + lead.len() as u32);
+        let old = if lead.contains('\n') { self.indent_of_line(child_line).len() } else { base.len() };
+        let fix = (!text_space).then(|| Edit {
+            start: open_end,
+            end: close_start,
+            text: format!("\n{indent}{}\n{base}", reindent(child, old, indent.len())),
+        });
+
+        self.report("jsx-child", open_end, "a single JSX child goes on its own line", fix);
+    }
 }
 
 fn reindent(text: &str, old: usize, new: usize) -> String {
@@ -425,25 +479,19 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         let open = &it.opening_element;
         let splits = open.attributes.len() > 1
             && !self.is_vertical(open.span, &open.attributes.iter().map(|a| Some(a.span())).collect::<Vec<_>>());
-        let line = self.lines.line(it.span.start);
-        let before = self.src[self.lines.line_start(line) as usize..it.span.start as usize].trim_end();
-        let after_assign = before.ends_with('=') || before.ends_with("=>") || before.ends_with("return");
+        self.check_wrap(it.span, splits, Some(open.span.start));
 
-        if self.cfg.rules.jsx_props && after_assign && (splits || self.is_multiline(it.span)) {
-            let base = self.indent_of_line(line);
-            let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
-            let text = &self.src[it.span.start as usize..it.span.end as usize];
-            let fix = Edit {
-                start: it.span.start,
-                end: it.span.end,
-                text: format!("(\n{inner}{}\n{base})", reindent(text, base.len(), inner.len())),
-            };
-
-            self.skip.insert(open.span.start);
-            self.report("jsx-props", it.span.start, "multi-line JSX should start on its own line inside ( )", Some(fix));
+        if let Some(close) = &it.closing_element {
+            self.check_single_child(it.span.start, open.span.end, close.span.start, &it.children);
         }
 
         walk::walk_jsx_element(self, it);
+    }
+
+    fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
+        self.check_wrap(it.span, false, None);
+        self.check_single_child(it.span.start, it.opening_fragment.span.end, it.closing_fragment.span.start, &it.children);
+        walk::walk_jsx_fragment(self, it);
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {

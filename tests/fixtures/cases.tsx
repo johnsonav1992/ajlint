@@ -38,3 +38,5 @@ const nested = (
     <Item id={1} label="One" />
   </Card>
 );
+const frag = <>{list.map((i) => <li key={i}>{i}</li>)}</>;
+const spaced = <b> keep space</b>;

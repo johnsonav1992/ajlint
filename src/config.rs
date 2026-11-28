@@ -10,6 +10,7 @@ blank-before-return = true
 multiline-collections = true
 logical-spacing = true
 jsx-props = true
+jsx-child = true
 
 [options]
 indent = 2
@@ -26,6 +27,7 @@ pub struct Rules {
     pub multiline_collections: bool,
     pub logical_spacing: bool,
     pub jsx_props: bool,
+    pub jsx_child: bool,
 }
 
 impl Default for Rules {
@@ -35,6 +37,7 @@ impl Default for Rules {
             multiline_collections: true,
             logical_spacing: true,
             jsx_props: true,
+            jsx_child: true,
         }
     }
 }

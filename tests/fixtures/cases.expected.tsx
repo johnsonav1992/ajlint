@@ -97,13 +97,19 @@ test('x', () => {
   ]);
 });
 
-const one = <Button onClick={go}>Go</Button>;
+const one = (
+  <Button onClick={go}>
+    Go
+  </Button>
+);
 
 const two = (
   <Button
     variant="primary"
     onClick={go}
-  >Go</Button>
+  >
+    Go
+  </Button>
 );
 
 const selfClosing = (
@@ -128,3 +134,15 @@ const nested = (
     />
   </Card>
 );
+
+const frag = (
+  <>
+    {list.map((i) => (
+      <li key={i}>
+        {i}
+      </li>
+    ))}
+  </>
+);
+
+const spaced = <b> keep space</b>;
