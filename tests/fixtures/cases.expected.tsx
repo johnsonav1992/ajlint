@@ -30,19 +30,15 @@ function toast(error: string) {
     },
   };
 
-  const cb = (
-    {
+  const cb = ({
       a,
       b,
-    }: Props,
-  ) => a + b;
+  }: Props) => a + b;
 
-  const long = (
-    {
+  const long = ({
       someVeryLongPropertyName,
       anotherVeryLongPropertyName,
-    }: SomeLongPropsType,
-  ): ReturnType => null;
+  }: SomeLongPropsType): ReturnType => null;
 
   // @ts-expect-error legacy
   const guarded = { x: makeThing(), y: [1, 2].map((n) => n * 2), zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz: 1 };

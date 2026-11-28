@@ -3,12 +3,10 @@ import { api } from './api';
 
 type Props = { id: string; tags: string[] };
 
-export function Widget(
-  {
+export function Widget({
     id,
     tags,
-  }: Props,
-) {
+}: Props) {
   const [
     data,
     setData,

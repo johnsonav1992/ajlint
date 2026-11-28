@@ -49,6 +49,7 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
         comments: ret.program.comments.iter().map(|c| c.span).collect(),
         diagnostics: Vec::new(),
         skip: Default::default(),
+        param_patterns: Default::default(),
     };
 
     linter.visit_program(&ret.program);
@@ -139,6 +140,7 @@ struct Linter<'s, 'c> {
     comments: Vec<Span>,
     diagnostics: Vec<Diagnostic>,
     skip: std::collections::HashSet<u32>,
+    param_patterns: std::collections::HashSet<u32>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -353,7 +355,8 @@ impl<'s, 'c> Linter<'s, 'c> {
         }
 
         let base = self.indent_of_line(self.lines.line(span.start));
-        let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
+        let levels = if self.param_patterns.contains(&span.start) { 2 } else { 1 };
+        let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent * levels));
         let mut out = format!("{}\n", &self.src[span.start as usize..(span.start + head) as usize]);
 
         for (i, item) in items.iter().enumerate() {
@@ -510,32 +513,12 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_jsx_opening_element(self, it);
     }
 
-    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
-        let typed_pattern = it.items.iter().find_map(|p| match &p.pattern {
-            BindingPattern::ObjectPattern(op) if p.type_annotation.is_some() => Some(op),
-            _ => None,
-        });
-        let wrapped = self.src[it.span.start as usize..].starts_with('(');
-
-        if let Some(op) = typed_pattern {
-            let mut items: Vec<Option<Span>> = op.properties.iter().map(|p| Some(p.span)).collect();
-
-            items.extend(op.rest.as_ref().map(|r| Some(r.span)));
-
-            if wrapped && !self.is_multiline(it.span) && self.needs_split(op.span, &items) {
-                let mut params: Vec<Option<Span>> = it.items.iter().map(|p| Some(p.span)).collect();
-
-                params.extend(it.rest.as_ref().map(|r| Some(r.span)));
-
-                let trailing = self.cfg.options.trailing_comma && it.rest.is_none();
-                let fix = self.build_split_fix(it.span, &params, 1, 1, true, trailing);
-
-                self.skip.insert(op.span.start);
-                self.report("multiline-collections", it.span.start, "typed destructured parameter should sit on its own line", fix);
-            }
+    fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
+        if let BindingPattern::ObjectPattern(op) = &it.pattern {
+            self.param_patterns.insert(op.span.start);
         }
 
-        walk::walk_formal_parameters(self, it);
+        walk::walk_formal_parameter(self, it);
     }
 
     fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
