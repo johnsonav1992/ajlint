@@ -6,7 +6,6 @@ A small, fast linter and fixer for JS/TS, built in Rust on the `oxc` parser. It 
 
 | Rule | Fix | What it wants |
 | --- | --- | --- |
-| `no-any` | report only | no `any` type |
 | `blank-before-return` | auto | a blank line before `return` (unless it's first in the block) |
 | `multiline-collections` | auto | arrays/objects (and destructuring) with 2+ entries listed one per line |
 | `logical-spacing` | auto | blank lines between logical chunks: around multi-line blocks (`if`/`for`/`try`/functions/callbacks), and when the kind of statement changes (imports → types → declarations → calls → control flow) |
@@ -33,7 +32,6 @@ For agents (paste into CLAUDE.md / AGENTS.md):
 
 ```toml
 [rules]
-no-any = true
 blank-before-return = true
 multiline-collections = true
 logical-spacing = true

@@ -6,7 +6,6 @@ pub const FILE_NAME: &str = "ajlint.toml";
 pub const DEFAULT_TOML: &str = r#"# ajlint config: https://github.com/johnsonav1992/ajlint
 
 [rules]
-no-any = true
 blank-before-return = true
 multiline-collections = true
 logical-spacing = true
@@ -21,7 +20,6 @@ ignore = []
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Rules {
-    pub no_any: bool,
     pub blank_before_return: bool,
     pub multiline_collections: bool,
     pub logical_spacing: bool,
@@ -30,7 +28,6 @@ pub struct Rules {
 impl Default for Rules {
     fn default() -> Self {
         Self {
-            no_any: true,
             blank_before_return: true,
             multiline_collections: true,
             logical_spacing: true,

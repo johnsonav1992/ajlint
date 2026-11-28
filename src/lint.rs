@@ -402,12 +402,6 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_statements(self, it);
     }
 
-    fn visit_ts_any_keyword(&mut self, it: &TSAnyKeyword) {
-        if self.cfg.rules.no_any {
-            self.report("no-any", it.span.start, "avoid `any`; use a real type or `unknown`", None);
-        }
-    }
-
     fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
         let has_hole = it.elements.iter().any(|e| matches!(e, ArrayExpressionElement::Elision(_)));
         let items: Vec<Span> = it.elements.iter().map(|e| e.span()).collect();
