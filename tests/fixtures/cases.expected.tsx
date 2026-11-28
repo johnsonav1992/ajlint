@@ -133,11 +133,13 @@ const nested = (
 
 const frag = (
   <>
-    {list.map((i) => (
-      <li key={i}>
-        {i}
-      </li>
-    ))}
+    {
+      list.map((i) => (
+        <li key={i}>
+          {i}
+        </li>
+      ))
+    }
   </>
 );
 
@@ -159,3 +161,10 @@ const grouped = (
 
 // @ts-expect-error legacy props
 const guardedJsx = <Old a={1} b={2}><span /></Old>;
+
+export function Table<
+  Row,
+  Key extends string = string,
+>(handle: Handle<Row>) {
+  return handle;
+}

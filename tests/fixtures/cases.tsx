@@ -44,3 +44,7 @@ render(<Widget id="1" tags={tags} />);
 const grouped = (<Box a={1} b={2} />);
 // @ts-expect-error legacy props
 const guardedJsx = <Old a={1} b={2}><span /></Old>;
+
+export function Table<Row, Key extends string = string>(handle: Handle<Row>) {
+  return handle;
+}

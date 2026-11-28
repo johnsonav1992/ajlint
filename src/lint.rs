@@ -522,19 +522,18 @@ impl<'s, 'c> Linter<'s, 'c> {
     fn check_children_braces(&mut self, children: &[JSXChild]) {
         for child in children {
             if let JSXChild::ExpressionContainer(it) = child {
-                self.check_expression_braces(it, false);
+                self.check_expression_braces(it);
             }
         }
     }
 
-    fn check_expression_braces(&mut self, it: &JSXExpressionContainer, in_prop: bool) {
-        let eligible = match &it.expression {
-            JSXExpression::LogicalExpression(_) | JSXExpression::ConditionalExpression(_) => true,
-            JSXExpression::CallExpression(_) => in_prop,
-            _ => false,
-        };
-
-        if !eligible {
+    fn check_expression_braces(&mut self, it: &JSXExpressionContainer) {
+        if !matches!(
+            it.expression,
+            JSXExpression::LogicalExpression(_)
+                | JSXExpression::ConditionalExpression(_)
+                | JSXExpression::CallExpression(_)
+        ) {
             return;
         }
 
@@ -726,7 +725,7 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
         if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
-            self.check_expression_braces(c, true);
+            self.check_expression_braces(c);
         }
 
         walk::walk_jsx_attribute(self, it);
@@ -761,6 +760,13 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
         self.check_collection("object", it.span, items, None);
         walk::walk_object_expression(self, it);
+    }
+
+    fn visit_ts_type_parameter_declaration(&mut self, it: &TSTypeParameterDeclaration<'a>) {
+        let items = it.params.iter().map(|p| Some(p.span)).collect();
+
+        self.check_collection("type parameter list", it.span, items, None);
+        walk::walk_ts_type_parameter_declaration(self, it);
     }
 
     fn visit_object_pattern(&mut self, it: &ObjectPattern<'a>) {
