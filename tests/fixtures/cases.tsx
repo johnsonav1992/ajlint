@@ -29,3 +29,12 @@ test('x', () => {
   expect(screen.getByText('hi')).toBeTruthy();
   expect(user.calls).toEqual([1, 2]);
 });
+
+const one = <Button onClick={go}>Go</Button>;
+const two = <Button variant="primary" onClick={go}>Go</Button>;
+const selfClosing = <Input<string> value={v} onChange={(e) => set(e.target.value)} disabled />;
+const nested = (
+  <Card title="Hi" footer={<Link href="/" external />}>
+    <Item id={1} label="One" />
+  </Card>
+);

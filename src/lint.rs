@@ -308,17 +308,21 @@ impl<'s, 'c> Linter<'s, 'c> {
             return false;
         }
 
-        let mut prev_line = open_line;
+        !self.is_vertical(span, items)
+    }
+
+    fn is_vertical(&self, span: Span, items: &[Option<Span>]) -> bool {
+        let mut prev_line = self.lines.line(span.start);
 
         for item in items.iter().flatten() {
             if self.lines.line(item.start) == prev_line {
-                return true;
+                return false;
             }
 
             prev_line = self.lines.line(item.end.saturating_sub(1).max(item.start));
         }
 
-        self.lines.line(span.end - 1) == prev_line
+        self.lines.line(span.end - 1) != prev_line
     }
 
     fn check_collection(&mut self, kind: &str, span: Span, items: &[Option<Span>], last_is_rest: bool) {
@@ -326,7 +330,8 @@ impl<'s, 'c> Linter<'s, 'c> {
             return;
         }
 
-        let fix = self.build_split_fix(span, items, last_is_rest);
+        let trailing = self.cfg.options.trailing_comma && !last_is_rest;
+        let fix = self.build_split_fix(span, items, 1, 1, true, trailing);
 
         self.report(
             "multiline-collections",
@@ -336,7 +341,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         );
     }
 
-    fn build_split_fix(&self, span: Span, items: &[Option<Span>], last_is_rest: bool) -> Option<Edit> {
+    fn build_split_fix(&self, span: Span, items: &[Option<Span>], head: u32, tail: u32, commas: bool, trailing: bool) -> Option<Edit> {
         let inside_item = |c: &Span| items.iter().flatten().any(|i| c.start >= i.start && c.end <= i.end);
         let stray_comment = self
             .comments
@@ -349,7 +354,7 @@ impl<'s, 'c> Linter<'s, 'c> {
 
         let base = self.indent_of_line(self.lines.line(span.start));
         let inner = format!("{base}{}", " ".repeat(self.cfg.options.indent));
-        let mut out = format!("{}\n", &self.src[span.start as usize..span.start as usize + 1]);
+        let mut out = format!("{}\n", &self.src[span.start as usize..(span.start + head) as usize]);
 
         for (i, item) in items.iter().enumerate() {
             let part = match item {
@@ -371,13 +376,13 @@ impl<'s, 'c> Linter<'s, 'c> {
                 None => String::new(),
             };
             let last = i == items.len() - 1;
-            let comma = if !last || (self.cfg.options.trailing_comma && !last_is_rest) { "," } else { "" };
+            let comma = if commas && (!last || trailing) { "," } else { "" };
 
             out.push_str(&format!("{inner}{part}{comma}\n"));
         }
 
         out.push_str(base);
-        out.push_str(&self.src[span.end as usize - 1..span.end as usize]);
+        out.push_str(&self.src[(span.end - tail) as usize..span.end as usize]);
 
         Some(Edit {
             start: span.start,
@@ -416,6 +421,20 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_statements(self, it);
     }
 
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        let items: Vec<Option<Span>> = it.attributes.iter().map(|a| Some(a.span())).collect();
+
+        if self.cfg.rules.jsx_props && items.len() > 1 && !self.is_vertical(it.span, &items) {
+            let head = it.type_arguments.as_ref().map_or(it.name.span().end, |t| t.span.end) - it.span.start;
+            let tail = if self.src[..it.span.end as usize].ends_with("/>") { 2 } else { 1 };
+            let fix = self.build_split_fix(it.span, &items, head, tail, false, false);
+
+            self.report("jsx-props", it.span.start, "tag with 2+ props should list one prop per line", fix);
+        }
+
+        walk::walk_jsx_opening_element(self, it);
+    }
+
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
         let typed_pattern = it.items.iter().find_map(|p| match &p.pattern {
             BindingPattern::ObjectPattern(op) if p.type_annotation.is_some() => Some(op),
@@ -433,7 +452,8 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
 
                 params.extend(it.rest.as_ref().map(|r| Some(r.span)));
 
-                let fix = self.build_split_fix(it.span, &params, it.rest.is_some());
+                let trailing = self.cfg.options.trailing_comma && it.rest.is_none();
+                let fix = self.build_split_fix(it.span, &params, 1, 1, true, trailing);
 
                 self.skip.insert(op.span.start);
                 self.report("multiline-collections", it.span.start, "typed destructured parameter should sit on its own line", fix);

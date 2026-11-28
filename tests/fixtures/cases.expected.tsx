@@ -55,13 +55,16 @@ function toast(error: string) {
   return z;
 }
 
-const el = <Box sx={{
-  p: 2,
-  m: 1,
-}} items={[
-  a,
-  b,
-]} />;
+const el = <Box
+  sx={{
+    p: 2,
+    m: 1,
+  }}
+  items={[
+    a,
+    b,
+  ]}
+/>;
 
 const el2 = (
   <Box
@@ -91,3 +94,31 @@ test('x', () => {
     2,
   ]);
 });
+
+const one = <Button onClick={go}>Go</Button>;
+
+const two = <Button
+  variant="primary"
+  onClick={go}
+>Go</Button>;
+
+const selfClosing = <Input<string>
+  value={v}
+  onChange={(e) => set(e.target.value)}
+  disabled
+/>;
+
+const nested = (
+  <Card
+    title="Hi"
+    footer={<Link
+      href="/"
+      external
+    />}
+  >
+    <Item
+      id={1}
+      label="One"
+    />
+  </Card>
+);

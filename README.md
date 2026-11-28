@@ -9,6 +9,7 @@ A small, fast linter and fixer for JS/TS, built in Rust on the `oxc` parser. It 
 | `blank-before-return` | auto | a blank line before `return` (unless it's first in the block) |
 | `multiline-collections` | auto | arrays/objects (and destructuring) with 2+ entries listed one per line. Array holes (`[, a]`) aren't entries. A typed destructured parameter moves onto its own lines first. Lines under `// @ts-expect-error`, `// @ts-ignore`, `// eslint-disable-next-line` are left alone. |
 | `logical-spacing` | auto | blank lines between logical chunks: around multi-line blocks (`if`/`for`/`try`/functions/callbacks), and when the kind of statement changes (imports → types → declarations → calls → assertions (`expect`/`assert`) → control flow) |
+| `jsx-props` | auto | JSX tags with 2+ props list one prop per line, with `>` / `/>` on its own line; 0–1 props stay inline |
 
 Consecutive statements of the same kind (a run of `const`s, a run of calls) stay together.
 
@@ -35,6 +36,7 @@ For agents (paste into CLAUDE.md / AGENTS.md):
 blank-before-return = true
 multiline-collections = true
 logical-spacing = true
+jsx-props = true
 
 [options]
 indent = 2

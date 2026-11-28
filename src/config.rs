@@ -9,6 +9,7 @@ pub const DEFAULT_TOML: &str = r#"# ajlint config: https://github.com/johnsonav1
 blank-before-return = true
 multiline-collections = true
 logical-spacing = true
+jsx-props = true
 
 [options]
 indent = 2
@@ -24,6 +25,7 @@ pub struct Rules {
     pub blank_before_return: bool,
     pub multiline_collections: bool,
     pub logical_spacing: bool,
+    pub jsx_props: bool,
 }
 
 impl Default for Rules {
@@ -32,6 +34,7 @@ impl Default for Rules {
             blank_before_return: true,
             multiline_collections: true,
             logical_spacing: true,
+            jsx_props: true,
         }
     }
 }
