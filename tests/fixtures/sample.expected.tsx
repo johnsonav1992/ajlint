@@ -3,29 +3,15 @@ import { api } from './api';
 
 type Props = { id: string; tags: string[] };
 
-export function Widget({
-  id,
-  tags,
-}: Props) {
-  const [
-    data,
-    setData,
-  ] = useState<any>(null);
+export function Widget({ id, tags }: Props) {
+  const [data, setData] = useState<any>(null);
 
   const opts = {
     method: 'GET',
-    headers: {
-      a: 1,
-      b: 2,
-    },
+    headers: { a: 1, b: 2 },
   };
 
-  const list = [
-    1,
-    2,
-    3,
-  ];
-
+  const list = [1, 2, 3];
   const name = 'x';
   const count = 2;
 

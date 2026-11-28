@@ -1,0 +1,56 @@
+function toast(error: string) {
+  if (error) return { text: error, tone: 'error' };
+
+  const statuses = ['draft', 'sent', 'paid'];
+  let [, a, b] = pair;
+  const [first, , third] = list;
+
+  const opts = {
+    method: 'GET',
+    headers: { a: 1, b: 2 },
+  };
+
+  const cb = ({ a, b }: Props) => a + b;
+
+  const long = (
+    {
+      someVeryLongPropertyName,
+      anotherVeryLongPropertyName,
+    }: SomeLongPropsType,
+  ): ReturnType => null;
+
+  // @ts-expect-error legacy
+  const guarded = { x: makeThing(), y: [1, 2].map((n) => n * 2), zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz: 1 };
+
+  const z = {
+    ok: true,
+    run: () => 1,
+  };
+
+  return z;
+}
+
+const el = <Box sx={{ p: 2, m: 1 }} items={[a, b]} />;
+
+const el2 = (
+  <Box
+    sx={{
+      p: 2,
+      m: 1,
+      onX: () => 1,
+    }}
+    items={[a, b]}
+  >
+    <Child />
+  </Box>
+);
+
+test('x', () => {
+  const user = makeUser();
+
+  render(user);
+  click();
+
+  expect(screen.getByText('hi')).toBeTruthy();
+  expect(user.calls).toEqual([1, 2]);
+});

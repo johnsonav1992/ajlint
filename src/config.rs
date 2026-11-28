@@ -12,6 +12,7 @@ logical-spacing = true
 
 [options]
 indent = 2
+print-width = 80
 trailing-comma = true
 include-destructuring = true
 include = ["."]
@@ -40,6 +41,7 @@ impl Default for Rules {
 #[serde(default, rename_all = "kebab-case")]
 pub struct Options {
     pub indent: usize,
+    pub print_width: usize,
     pub trailing_comma: bool,
     pub include_destructuring: bool,
     pub include: Vec<String>,
@@ -50,6 +52,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             indent: 2,
+            print_width: 80,
             trailing_comma: true,
             include_destructuring: true,
             include: vec![".".into()],
