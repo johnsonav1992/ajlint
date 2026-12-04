@@ -126,3 +126,27 @@ const data = form([
   ['titleId', 't1'],
   ['startsOn', '2026-12-01'],
 ])
+
+let next = again
+  ? `${base}?${new URLSearchParams({
+      email: again.email,
+      again: '1',
+    })}`
+  : other
+
+let hung = again
+  ? `${base}?${new URLSearchParams({
+      email: again.email,
+      again: '1',
+    })}`
+  : other
+
+function show() {
+  return context.render(
+    <ForgotPage
+      email={result.email}
+      error={result.error}
+    />,
+    { status: 422 },
+  )
+}

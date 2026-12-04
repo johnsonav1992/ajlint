@@ -60,7 +60,6 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
     };
 
     let mut finder = TemplateFinder {
-        lines: &linter.lines,
         found: Vec::new(),
     };
 
@@ -509,7 +508,17 @@ impl<'s, 'c> Linter<'s, 'c> {
             edits.push((prev.end, next, op));
         }
 
-        if !broken || self.is_frozen(span.start) {
+        if self.is_frozen(span.start) {
+            return;
+        }
+
+        if !broken {
+            for &(next, op) in &parts[1..] {
+                if op == "?" || op == ":" {
+                    self.check_branch_indent(next);
+                }
+            }
+
             return;
         }
 
@@ -558,6 +567,35 @@ impl<'s, 'c> Linter<'s, 'c> {
         });
 
         self.report(rule, span.start, message, fix);
+    }
+
+    /// A branch on its own line hangs its later lines under the code after `?` or `:`.
+    fn check_branch_indent(&mut self, branch: Span) {
+        let last = self.last_line(branch);
+
+        if !self.is_multiline(branch) || self.has_tall_template(branch) {
+            return;
+        }
+
+        let indent = self.indent_of_line(self.lines.line(branch.start));
+        let closing = self.indent_of_line(last);
+
+        if closing != indent || !self.line_text(last)[closing.len()..].starts_with(['}', ']', ')']) {
+            return;
+        }
+
+        let fix = Edit {
+            start: branch.start,
+            end: branch.end,
+            text: reindent(self.text(branch), 0, self.cfg.options.indent),
+        };
+
+        self.report(
+            "multiline-ternary",
+            branch.start,
+            "a branch's lines should be indented past its `?` or `:`",
+            Some(fix),
+        );
     }
 
     fn check_ternary(&mut self, it: &ConditionalExpression) {
@@ -783,8 +821,42 @@ impl<'s, 'c> Linter<'s, 'c> {
         }
 
         let items: Vec<Option<Span>> = arguments.iter().map(|a| Some(a.span())).collect();
+        let parens = Span::new(callee_end + open as u32, end);
+        let tall_jsx = arguments.iter().any(|a| {
+            matches!(a, Argument::JSXElement(_) | Argument::JSXFragment(_))
+                && self.is_multiline(a.span())
+        });
 
-        self.offer_list(Span::new(callee_end + open as u32, end), &items, true);
+        if tall_jsx && arguments.len() > 1 {
+            self.check_jsx_arguments(parens, &items);
+        }
+
+        self.offer_list(parens, &items, true);
+    }
+
+    /// A call with a multi-line component among its arguments lists each argument on its own line.
+    fn check_jsx_arguments(&mut self, parens: Span, items: &[Option<Span>]) {
+        let mut previous = parens.start;
+        let mut shared = false;
+
+        for item in items.iter().flatten() {
+            shared |= self.lines.line(previous) == self.lines.line(item.start);
+            previous = item.end - 1;
+        }
+
+        if !self.cfg.rules.jsx_props || !shared || self.is_frozen(parens.start) {
+            return;
+        }
+
+        let trailing = self.cfg.options.trailing_comma;
+        let fix = self.build_split_fix(parens, items, 1, 1, true, trailing);
+
+        self.report(
+            "jsx-props",
+            parens.start,
+            "arguments beside a multi-line component should each start a line",
+            fix,
+        );
     }
 
     /// A long call used as an `if` / `while` condition goes on its own lines inside the parens.
@@ -1631,14 +1703,13 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
     }
 }
 
-struct TemplateFinder<'l> {
-    lines: &'l LineIndex,
+struct TemplateFinder {
     found: Vec<Span>,
 }
 
-impl<'a> Visit<'a> for TemplateFinder<'_> {
+impl<'a> Visit<'a> for TemplateFinder {
     fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
-        if self.lines.line(it.span.start) != self.lines.line(it.span.end - 1) {
+        if it.quasis.iter().any(|q| q.value.raw.contains('\n')) {
             self.found.push(it.span);
         }
 
