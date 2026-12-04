@@ -6,7 +6,7 @@ fn fixtures_fix_to_expected_and_are_idempotent() {
 
     std::fs::create_dir_all(&dir).unwrap();
 
-    for name in ["sample", "cases", "jsx"] {
+    for name in ["sample", "cases", "jsx", "layout"] {
         let file = dir.join(format!("{name}.tsx"));
 
         std::fs::copy(format!("tests/fixtures/{name}.tsx"), &file).unwrap();
@@ -18,7 +18,8 @@ fn fixtures_fix_to_expected_and_are_idempotent() {
                 .unwrap();
 
             let actual = std::fs::read_to_string(&file).unwrap();
-            let expected = std::fs::read_to_string(format!("tests/fixtures/{name}.expected.tsx")).unwrap();
+            let expected =
+                std::fs::read_to_string(format!("tests/fixtures/{name}.expected.tsx")).unwrap();
 
             assert_eq!(actual, expected, "{name}");
         }

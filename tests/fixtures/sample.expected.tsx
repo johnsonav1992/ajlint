@@ -7,10 +7,7 @@ export function Widget({
     id,
     tags,
 }: Props) {
-  const [
-    data,
-    setData,
-  ] = useState<any>(null);
+  const [data, setData] = useState<any>(null);
 
   const opts = {
     method: 'GET',

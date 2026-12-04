@@ -4,7 +4,13 @@ use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-use std::collections::HashSet;
+use oxc_syntax::operator::LogicalOperator;
+use std::collections::{BTreeMap, HashSet};
+
+const LONG_LINE: usize = 120;
+const SHORT_TEXT_WORDS: usize = 3;
+/// Argument lists shorter than this aren't worth splitting.
+const SHORT_ARGUMENTS: u32 = 40;
 
 pub struct Edit {
     pub start: u32,
@@ -46,6 +52,9 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
         call_args: Default::default(),
         frozen: Vec::new(),
         tall_templates: Vec::new(),
+        chained: Default::default(),
+        template_depth: 0,
+        lists: Default::default(),
     };
 
     let mut finder = TemplateFinder {
@@ -56,6 +65,7 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
     finder.visit_program(&ret.program);
     linter.tall_templates = finder.found;
     linter.visit_program(&ret.program);
+    linter.report_lists();
 
     LintResult {
         diagnostics: linter.diagnostics,
@@ -149,6 +159,10 @@ struct Linter<'s, 'c> {
     call_args: HashSet<u32>,
     frozen: Vec<Span>,
     tall_templates: Vec<Span>,
+    chained: HashSet<u32>,
+    template_depth: usize,
+    /// The widest splittable argument or parameter list on each over-long line.
+    lists: BTreeMap<usize, (u32, Edit)>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -206,6 +220,20 @@ impl<'s, 'c> Linter<'s, 'c> {
         let text = self.line_text(line);
 
         &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
+    }
+
+    /// The indent that lines hanging off this one build on: past a leading operator, if any.
+    fn base_of_line(&self, line: usize) -> String {
+        let indent = self.indent_of_line(line);
+        let hangs = ["? ", ": ", "&& ", "|| ", "?? "]
+            .iter()
+            .any(|op| self.line_text(line)[indent.len()..].starts_with(op));
+
+        if hangs {
+            self.nested_indent(indent, 1)
+        } else {
+            indent.to_string()
+        }
     }
 
     fn category(&self, stmt: &Statement) -> Category {
@@ -349,6 +377,12 @@ impl<'s, 'c> Linter<'s, 'c> {
     ) {
         items.extend(rest.map(Some));
 
+        if kind.ends_with("array") && rest.is_none() && self.is_plain_pair(&items) {
+            self.check_pair(span, &items);
+
+            return;
+        }
+
         if !self.cfg.rules.multiline_collections
             || self.skip.contains(&span.start)
             || items.iter().flatten().count() < 2
@@ -368,6 +402,577 @@ impl<'s, 'c> Linter<'s, 'c> {
             format!("{kind} should list one entry per line"),
             fix,
         );
+    }
+
+    fn text(&self, span: Span) -> &'s str {
+        &self.src[span.start as usize..span.end as usize]
+    }
+
+    fn is_plain_pair(&self, items: &[Option<Span>]) -> bool {
+        let plain = |s: &Span| {
+            self.text(*s)
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_$.?!".contains(c))
+        };
+
+        items.len() == 2 && items.iter().all(|i| i.as_ref().is_some_and(plain))
+    }
+
+    /// Rejoins an exploded pair; a type annotation after `]` is left alone.
+    fn check_pair(&mut self, span: Span, items: &[Option<Span>]) {
+        let [Some(a), Some(b)] = items else { return };
+        let Some(close) = self.src[b.end as usize..span.end as usize].find(']') else {
+            return;
+        };
+        let end = b.end + close as u32 + 1;
+        let whole = Span::new(span.start, end);
+
+        if !self.cfg.rules.multiline_collections
+            || !self.is_multiline(whole)
+            || self.is_frozen(span.start)
+            || self.is_guarded(self.lines.line(span.start))
+            || self
+                .comments
+                .iter()
+                .any(|c| c.start > span.start && c.end < end)
+        {
+            return;
+        }
+
+        let fix = Edit {
+            start: span.start,
+            end,
+            text: format!("[{}, {}]", self.text(*a), self.text(*b)),
+        };
+
+        self.report(
+            "multiline-collections",
+            span.start,
+            "a short pair stays on one line",
+            Some(fix),
+        );
+    }
+
+    /// Puts each operator on its own line, one level in. `parts` are the operands.
+    fn break_before(
+        &mut self,
+        rule: &'static str,
+        message: &'static str,
+        span: Span,
+        parts: &[(Span, &str)],
+    ) {
+        let line = self.lines.line(span.start);
+        let base = self.indent_of_line(line);
+        let condition = ["if (", "while ("]
+            .iter()
+            .any(|k| self.src[..span.start as usize].ends_with(k))
+            && self.src[span.end as usize..].starts_with(')');
+        let inner = if condition {
+            base.to_string()
+        } else {
+            self.nested_indent(base, 1)
+        };
+        let mut broken = false;
+        let mut fixable = !self.has_tall_template(span);
+        let mut edits = Vec::new();
+
+        for pair in parts.windows(2) {
+            let (prev, (next, op)) = (pair[0].0, pair[1]);
+            let gap = &self.src[prev.end as usize..next.start as usize];
+            let own_line = gap
+                .find(op)
+                .is_some_and(|i| gap[..i].contains('\n') && !gap[i..].contains('\n'));
+
+            broken |= !own_line;
+            fixable &= gap.trim() == op;
+            edits.push((prev.end, next, op));
+        }
+
+        if !broken || self.is_frozen(span.start) {
+            return;
+        }
+
+        let fix = fixable.then(|| {
+            let mut out = self.text(parts[0].0).to_string();
+
+            for (_, next, op) in &edits {
+                let next_line = self.lines.line(next.start);
+                let starts_line = self.src
+                    [self.lines.starts[next_line] as usize..next.start as usize]
+                    .trim()
+                    .trim_start_matches(['?', ':'])
+                    .is_empty();
+                let old = if starts_line {
+                    self.indent_of_line(next_line)
+                } else {
+                    base
+                };
+
+                let hang = if op.ends_with('.') {
+                    0
+                } else {
+                    self.cfg.options.indent
+                };
+                let space = if op.ends_with('.') { "" } else { " " };
+
+                out.push_str(&format!(
+                    "\n{inner}{op}{space}{}",
+                    reindent(self.text(*next), old.len(), inner.len() + hang)
+                ));
+            }
+
+            if condition {
+                out = format!(
+                    "\n{}{}\n{base}",
+                    self.nested_indent(base, 1),
+                    reindent(&out, base.len(), self.nested_indent(base, 1).len())
+                );
+            }
+
+            Edit {
+                start: span.start,
+                end: span.end,
+                text: out,
+            }
+        });
+
+        self.report(rule, span.start, message, fix);
+    }
+
+    fn check_ternary(&mut self, it: &ConditionalExpression) {
+        let mut nested = false;
+
+        for branch in [&it.consequent, &it.alternate] {
+            if let Expression::ConditionalExpression(c) = branch.without_parentheses() {
+                self.chained.insert(c.span.start);
+                nested = true;
+            }
+        }
+
+        let tall = [&it.consequent, &it.alternate]
+            .iter()
+            .any(|b| self.is_multiline(b.span()));
+
+        let chain = nested || tall || self.chained.contains(&it.span.start);
+        let multiline = self.cfg.rules.multiline_ternary && self.template_depth == 0 && chain;
+
+        if !multiline && !self.is_long(it.span) {
+            return;
+        }
+
+        self.break_before(
+            if multiline {
+                "multiline-ternary"
+            } else {
+                "long-lines"
+            },
+            "`?` and `:` should each start a line",
+            it.span,
+            &[
+                (it.test.span(), ""),
+                (it.consequent.span(), "?"),
+                (it.alternate.span(), ":"),
+            ],
+        );
+    }
+
+    fn check_logical(&mut self, it: &LogicalExpression) {
+        let op = it.operator.as_str();
+        let mut parts = Vec::new();
+        let mut left = it;
+
+        loop {
+            parts.push((left.right.span(), op));
+
+            match &left.left {
+                Expression::LogicalExpression(l) if l.operator == it.operator => {
+                    self.chained.insert(l.span.start);
+                    left = l;
+                }
+                first => {
+                    parts.push((first.span(), ""));
+                    break;
+                }
+            }
+        }
+
+        parts.reverse();
+
+        let coalesce = it.operator == LogicalOperator::Coalesce;
+        let chain = coalesce
+            && parts.len() > 2
+            && self.cfg.rules.multiline_ternary
+            && self.template_depth == 0
+            && !self.is_multiline(it.span)
+            && self.is_over_width(it.span);
+
+        if chain || (!coalesce && self.is_long(it.span)) {
+            self.break_before(
+                if chain {
+                    "multiline-ternary"
+                } else {
+                    "long-lines"
+                },
+                "a long chain should list one operand per line",
+                it.span,
+                &parts,
+            );
+        }
+    }
+
+    fn is_over_width(&self, span: Span) -> bool {
+        self.line_text(self.lines.line(span.start)).chars().count() > LONG_LINE
+    }
+
+    /// A one-line construct on an over-long line, which `long-lines` may split.
+    fn is_long(&self, span: Span) -> bool {
+        self.cfg.rules.long_lines
+            && self.template_depth == 0
+            && !self.is_multiline(span)
+            && !self.is_frozen(span.start)
+            && !self.is_guarded(self.lines.line(span.start))
+            && self.is_over_width(span)
+    }
+
+    fn check_method_chain(&mut self, it: &CallExpression) {
+        let mut parts = Vec::new();
+        let mut call = it;
+
+        let root_end = loop {
+            let Expression::StaticMemberExpression(member) = &call.callee else {
+                break call.span.end;
+            };
+
+            parts.push((Span::new(member.property.span.start, call.span.end), "."));
+
+            match &member.object {
+                Expression::CallExpression(inner) => {
+                    self.chained.insert(inner.span.start);
+                    call = inner;
+                }
+                root => break root.span().end,
+            }
+        };
+
+        if parts.len() < 2 || !self.is_long(it.span) {
+            return;
+        }
+
+        parts.push((Span::new(it.span.start, root_end), ""));
+        parts.reverse();
+
+        for part in parts.iter_mut().skip(1) {
+            let dot = self.src[..part.0.start as usize].trim_end();
+
+            if dot.ends_with("?.") {
+                part.1 = "?.";
+            }
+        }
+
+        self.break_before(
+            "long-lines",
+            "a long method chain should list one call per line",
+            it.span,
+            &parts,
+        );
+    }
+
+    /// Splits `{ a, b }` in an import or re-export.
+    fn check_specifiers(&mut self, statement: Span, specifiers: Vec<Span>) {
+        if specifiers.len() < 2 || !self.is_long(statement) {
+            return;
+        }
+
+        let (first, last) = (specifiers[0], specifiers[specifiers.len() - 1]);
+        let open = self.src[statement.start as usize..first.start as usize].rfind('{');
+        let close = self.src[last.end as usize..statement.end as usize].find('}');
+        let (Some(open), Some(close)) = (open, close) else {
+            return;
+        };
+        let braces = Span::new(statement.start + open as u32, last.end + close as u32 + 1);
+        let items: Vec<Option<Span>> = specifiers.into_iter().map(Some).collect();
+        let trailing = self.cfg.options.trailing_comma;
+        let fix = self.build_split_fix(braces, &items, 1, 1, true, trailing);
+
+        self.report(
+            "long-lines",
+            braces.start,
+            "a long import or export should list one name per line",
+            fix,
+        );
+    }
+
+    /// Offers a one-line `( … )` list for splitting; only the widest one per line is split per pass.
+    fn offer_list(&mut self, parens: Span, items: &[Option<Span>], trailing: bool) {
+        let width = parens.end - parens.start;
+
+        if width < SHORT_ARGUMENTS || !self.is_long(parens) {
+            return;
+        }
+
+        let line = self.lines.line(parens.start);
+
+        if self
+            .lists
+            .get(&line)
+            .is_some_and(|(widest, _)| *widest >= width)
+        {
+            return;
+        }
+
+        let trailing = trailing && self.cfg.options.trailing_comma;
+
+        if let Some(fix) = self.build_split_fix(parens, items, 1, 1, true, trailing) {
+            self.lists.insert(line, (width, fix));
+        }
+    }
+
+    fn report_lists(&mut self) {
+        for (_, fix) in std::mem::take(&mut self.lists).into_values() {
+            self.report(
+                "long-lines",
+                fix.start,
+                "a long argument or parameter list should list one per line",
+                Some(fix),
+            );
+        }
+    }
+
+    fn check_arguments(&mut self, callee_end: u32, end: u32, arguments: &[Argument]) {
+        let unsplittable = match arguments {
+            [] => true,
+            [only] => matches!(
+                only,
+                Argument::StringLiteral(_) | Argument::JSXElement(_) | Argument::JSXFragment(_)
+            ),
+            _ => false,
+        };
+        let template = arguments.iter().any(|a| {
+            matches!(
+                a,
+                Argument::TemplateLiteral(_) | Argument::TaggedTemplateExpression(_)
+            )
+        });
+        let Some(open) = self.src[callee_end as usize..end as usize].find('(') else {
+            return;
+        };
+
+        if unsplittable || template {
+            return;
+        }
+
+        let items: Vec<Option<Span>> = arguments.iter().map(|a| Some(a.span())).collect();
+
+        self.offer_list(Span::new(callee_end + open as u32, end), &items, true);
+    }
+
+    /// A long call used as an `if` / `while` condition goes on its own lines inside the parens.
+    fn check_condition(&mut self, test: &Expression) {
+        let call = match test {
+            Expression::UnaryExpression(u) => &u.argument,
+            other => other,
+        };
+        let span = test.span();
+
+        if !matches!(call, Expression::CallExpression(_))
+            || span.end - span.start < SHORT_ARGUMENTS
+            || !self.is_long(span)
+        {
+            return;
+        }
+
+        let base = self.indent_of_line(self.lines.line(span.start));
+        let inner = self.nested_indent(base, 1);
+        let fix = Edit {
+            start: span.start,
+            end: span.end,
+            text: format!("\n{inner}{}\n{base}", self.text(span)),
+        };
+
+        self.report(
+            "long-lines",
+            span.start,
+            "a long condition should be on its own line",
+            Some(fix),
+        );
+    }
+
+    fn check_type_literal(&mut self, it: &TSTypeLiteral) {
+        if it.members.len() < 2
+            || !self.is_long(it.span)
+            || self
+                .comments
+                .iter()
+                .any(|c| c.start > it.span.start && c.end < it.span.end)
+        {
+            return;
+        }
+
+        let base = self.indent_of_line(self.lines.line(it.span.start));
+        let inner = self.nested_indent(base, 1);
+        let semi = if self.src.contains(";\n") { ";" } else { "" };
+        let members: String = it
+            .members
+            .iter()
+            .map(|m| {
+                let text = self.text(m.span()).trim_end_matches([';', ',']);
+
+                format!("{inner}{text}{semi}\n")
+            })
+            .collect();
+        let fix = Edit {
+            start: it.span.start,
+            end: it.span.end,
+            text: format!("{{\n{members}{base}}}"),
+        };
+
+        self.report(
+            "long-lines",
+            it.span.start,
+            "a long object type should list one member per line",
+            Some(fix),
+        );
+    }
+
+    fn check_body(&mut self, stmt: Span, body: &Statement, has_else: bool) {
+        let span = body.span();
+
+        if !self.cfg.rules.multiline_body_braces
+            || matches!(body, Statement::BlockStatement(_))
+            || !self.is_multiline(span)
+            || self.is_frozen(stmt.start)
+        {
+            return;
+        }
+
+        let base = self.indent_of_line(self.lines.line(stmt.start));
+        let inner = self.nested_indent(base, 1);
+        let line = self.lines.line(span.start);
+        let head = self.src[..span.start as usize].trim_end();
+        let old = if head.len() < self.lines.starts[line] as usize {
+            self.indent_of_line(line)
+        } else {
+            base
+        };
+        let rest = &self.src[span.end as usize..];
+        let gap = if has_else {
+            rest.len() - rest.trim_start().len()
+        } else {
+            0
+        };
+        let tail = if has_else { " " } else { "" };
+        let fixable = !self.has_tall_template(span)
+            && !self
+                .comments
+                .iter()
+                .any(|c| c.start >= head.len() as u32 && c.end <= span.start)
+            && (!has_else || rest.trim_start().starts_with("else"));
+        let fix = fixable.then(|| Edit {
+            start: head.len() as u32,
+            end: span.end + gap as u32,
+            text: format!(
+                " {{\n{inner}{}\n{base}}}{tail}",
+                reindent(self.text(span), old.len(), inner.len())
+            ),
+        });
+
+        self.report(
+            "multiline-body-braces",
+            span.start,
+            "a multi-line body needs braces",
+            fix,
+        );
+    }
+
+    /// A destructured object beside other parameters: every parameter gets its own line.
+    fn check_parameters(&mut self, it: &FormalParameters) {
+        let destructures = it.items.iter().any(|p| {
+            matches!(&p.pattern, BindingPattern::ObjectPattern(o)
+                if o.properties.len() + usize::from(o.rest.is_some()) > 1)
+        });
+        let mut items: Vec<Option<Span>> = it.items.iter().map(|p| Some(p.span)).collect();
+
+        items.extend(it.rest.as_ref().map(|r| Some(r.span)));
+
+        if !destructures
+            || !self.cfg.rules.multiline_collections
+            || !self.cfg.options.include_destructuring
+            || self.is_frozen(it.span.start)
+            || self.is_guarded(self.lines.line(it.span.start))
+            || self.is_vertical(it.span, &items)
+        {
+            return;
+        }
+
+        let fix = self.parameters_fix(it, &items);
+
+        self.report(
+            "multiline-collections",
+            it.span.start,
+            "parameters around a destructured object should be listed one per line",
+            fix,
+        );
+    }
+
+    fn parameters_fix(&self, it: &FormalParameters, items: &[Option<Span>]) -> Option<Edit> {
+        if self
+            .comments
+            .iter()
+            .any(|c| c.start > it.span.start && c.end < it.span.end)
+        {
+            return None;
+        }
+
+        let base = self.indent_of_line(self.lines.line(it.span.start));
+        let inner = self.nested_indent(base, 1);
+        let deeper = self.nested_indent(base, 2);
+        let mut out = "(\n".to_string();
+
+        for (i, item) in items.iter().flatten().enumerate() {
+            let pattern = it.items.get(i).and_then(|p| match &p.pattern {
+                BindingPattern::ObjectPattern(o) => Some(o),
+                _ => None,
+            });
+            let part = match pattern {
+                Some(o) if o.properties.len() + usize::from(o.rest.is_some()) > 1 => {
+                    let entries: Vec<Span> = o
+                        .properties
+                        .iter()
+                        .map(|p| p.span)
+                        .chain(o.rest.as_ref().map(|r| r.span))
+                        .collect();
+                    let last = entries.last()?.end;
+                    let close = last + self.src[last as usize..item.end as usize].find('}')? as u32;
+                    let mut part = "{\n".to_string();
+
+                    for (j, entry) in entries.iter().enumerate() {
+                        let is_rest = o.rest.is_some() && j == entries.len() - 1;
+                        let comma = if is_rest { "" } else { "," };
+                        let text = self.moved_item_text(*entry, base, &deeper)?;
+
+                        part.push_str(&format!("{deeper}{text}{comma}\n"));
+                    }
+
+                    let tail = self.text(Span::new(close, item.end));
+
+                    part + &inner + &reindent(tail, base.len(), inner.len())
+                }
+                _ => self.moved_item_text(*item, base, &inner)?,
+            };
+            let comma = if it.rest.is_some() && i == items.len() - 1 {
+                ""
+            } else {
+                ","
+            };
+
+            out.push_str(&format!("{inner}{part}{comma}\n"));
+        }
+
+        Some(Edit {
+            start: it.span.start,
+            end: it.span.end,
+            text: format!("{out}{base})"),
+        })
     }
 
     fn build_split_fix(
@@ -394,7 +999,7 @@ impl<'s, 'c> Linter<'s, 'c> {
             return None;
         }
 
-        let base = self.indent_of_line(self.lines.line(span.start));
+        let base = &self.base_of_line(self.lines.line(span.start));
         let levels = if self.param_patterns.contains(&span.start) {
             2
         } else {
@@ -475,7 +1080,7 @@ impl<'s, 'c> Linter<'s, 'c> {
             return;
         }
 
-        let base = self.indent_of_line(line);
+        let base = &self.base_of_line(line);
         let inner = self.nested_indent(base, 1);
         let text = reindent(
             &self.src[span.start as usize..span.end as usize],
@@ -551,7 +1156,7 @@ impl<'s, 'c> Linter<'s, 'c> {
         }
 
         let line = self.lines.line(it.span.start);
-        let base = self.indent_of_line(line);
+        let base = &self.base_of_line(line);
         let indent = self.nested_indent(base, 1);
         let fix = Edit {
             start: it.span.start,
@@ -601,6 +1206,14 @@ impl<'s, 'c> Linter<'s, 'c> {
         );
     }
 
+    fn is_short_text(&self, span: Span) -> bool {
+        let words = self.text(span).trim();
+
+        self.cfg.rules.jsx_child
+            && !words.contains('\n')
+            && words.split_whitespace().count() <= SHORT_TEXT_WORDS
+    }
+
     fn check_single_child(
         &mut self,
         start: u32,
@@ -622,6 +1235,23 @@ impl<'s, 'c> Linter<'s, 'c> {
 
         let lead = &inner[..inner.len() - inner.trim_start().len()];
         let trail = &inner[inner.trim_end().len()..];
+        let words = inner.trim();
+        let short_text = matches!(real[0], JSXChild::Text(_))
+            && self.is_short_text(Span::new(open_end, close_start));
+
+        if short_text && !self.is_multiline(Span::new(start, open_end)) {
+            if lead.contains('\n') && trail.contains('\n') {
+                let fix = Edit {
+                    start: open_end,
+                    end: close_start,
+                    text: words.into(),
+                };
+
+                self.report("jsx-child", open_end, "short text stays inline", Some(fix));
+            }
+
+            return;
+        }
 
         if lead.contains('\n') && trail.contains('\n') {
             return;
@@ -687,11 +1317,110 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_statements(self, it);
     }
 
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        let named = it
+            .specifiers
+            .iter()
+            .flatten()
+            .filter(|s| matches!(s, ImportDeclarationSpecifier::ImportSpecifier(_)))
+            .map(|s| s.span())
+            .collect();
+
+        self.check_specifiers(it.span, named);
+        walk::walk_import_declaration(self, it);
+    }
+
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        let named = it.specifiers.iter().map(|s| s.span).collect();
+
+        self.check_specifiers(it.span, named);
+        walk::walk_export_named_declaration(self, it);
+    }
+
+    fn visit_ts_type_literal(&mut self, it: &TSTypeLiteral<'a>) {
+        self.check_type_literal(it);
+        walk::walk_ts_type_literal(self, it);
+    }
+
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        self.check_ternary(it);
+        walk::walk_conditional_expression(self, it);
+    }
+
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        if !self.chained.contains(&it.span.start) {
+            self.check_logical(it);
+        }
+
+        walk::walk_logical_expression(self, it);
+    }
+
+    fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+        self.template_depth += 1;
+        walk::walk_template_literal(self, it);
+        self.template_depth -= 1;
+    }
+
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        self.check_condition(&it.test);
+        self.check_body(it.span, &it.consequent, it.alternate.is_some());
+
+        if let Some(alternate) = &it.alternate
+            && !matches!(alternate, Statement::IfStatement(_))
+        {
+            self.check_body(it.span, alternate, false);
+        }
+
+        walk::walk_if_statement(self, it);
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        self.check_body(it.span, &it.body, false);
+        walk::walk_for_statement(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.check_body(it.span, &it.body, false);
+        walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.check_body(it.span, &it.body, false);
+        walk::walk_for_in_statement(self, it);
+    }
+
+    fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
+        self.check_condition(&it.test);
+        self.check_body(it.span, &it.body, false);
+        walk::walk_while_statement(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        let after = it
+            .type_arguments
+            .as_ref()
+            .map_or(it.callee.span().end, |t| t.span.end);
+
+        self.check_arguments(after, it.span.end, &it.arguments);
+        walk::walk_new_expression(self, it);
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let after = it
+            .type_arguments
+            .as_ref()
+            .map_or(it.callee.span().end, |t| t.span.end);
+
+        self.check_arguments(after, it.span.end, &it.arguments);
+
         if let [arg] = it.arguments.as_slice()
             && matches!(arg, Argument::JSXElement(_) | Argument::JSXFragment(_))
         {
             self.call_args.insert(arg.span().start);
+        }
+
+        if !self.chained.contains(&it.span.start) {
+            self.check_method_chain(it);
         }
 
         walk::walk_call_expression(self, it);
@@ -701,7 +1430,13 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         let open = &it.opening_element;
         let splits = self.props_need_split(open);
 
-        self.check_wrap(it.span, splits, Some(open.span.start));
+        let collapses = !splits
+            && !self.is_multiline(open.span)
+            && matches!(it.children.as_slice(), [JSXChild::Text(t)] if self.is_short_text(t.span));
+
+        if !collapses {
+            self.check_wrap(it.span, splits, Some(open.span.start));
+        }
 
         if let Some(close) = &it.closing_element {
             self.check_single_child(it.span.start, open.span.end, close.span.start, &it.children);
@@ -736,12 +1471,24 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_jsx_opening_element(self, it);
     }
 
-    fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
-        if let BindingPattern::ObjectPattern(op) = &it.pattern {
+    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        if it.items.len() + usize::from(it.rest.is_some()) > 1 {
+            self.check_parameters(it);
+
+            let items: Vec<Option<Span>> = it
+                .items
+                .iter()
+                .map(|p| Some(p.span))
+                .chain(it.rest.as_ref().map(|r| Some(r.span)))
+                .collect();
+
+            self.offer_list(it.span, &items, it.rest.is_none());
+        } else if let Some(BindingPattern::ObjectPattern(op)) = it.items.first().map(|p| &p.pattern)
+        {
             self.param_patterns.insert(op.span.start);
         }
 
-        walk::walk_formal_parameter(self, it);
+        walk::walk_formal_parameters(self, it);
     }
 
     fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {

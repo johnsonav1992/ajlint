@@ -1,8 +1,10 @@
 function toast(error: string) {
-  if (error) return {
-    text: error,
-    tone: 'error',
-  };
+  if (error) {
+    return {
+      text: error,
+      tone: 'error',
+    };
+  }
 
   const statuses = [
     'draft',
@@ -57,10 +59,7 @@ const el = (
       p: 2,
       m: 1,
     }}
-    items={[
-      a,
-      b,
-    ]}
+    items={[a, b]}
   />
 );
 
@@ -71,10 +70,7 @@ const el2 = (
       m: 1,
       onX: () => 1,
     }}
-    items={[
-      a,
-      b,
-    ]}
+    items={[a, b]}
   >
     <Child />
   </Box>
@@ -87,17 +83,10 @@ test('x', () => {
   click();
 
   expect(screen.getByText('hi')).toBeTruthy();
-  expect(user.calls).toEqual([
-    1,
-    2,
-  ]);
+  expect(user.calls).toEqual([1, 2]);
 });
 
-const one = (
-  <Button onClick={go}>
-    Go
-  </Button>
-);
+const one = <Button onClick={go}>Go</Button>;
 
 const two = (
   <Button
