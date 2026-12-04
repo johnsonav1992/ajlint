@@ -66,3 +66,12 @@ const view = open ? <Drawer
   id={id}
   onClose={close}
 /> : null
+
+const isCurrent = (row: { startedOn: string; endedOn: string | null }, today: ISODate) => row.startedOn <= today && (row.endedOn === null || row.endedOn > today)
+const data = form([[
+  'titleId',
+  't1',
+], [
+  'startsOn',
+  '2026-12-01',
+]])

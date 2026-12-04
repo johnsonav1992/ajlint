@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 
 const LONG_LINE: usize = 120;
 const SHORT_TEXT_WORDS: usize = 3;
+const SHORT_STRING: usize = 22;
 /// Argument lists shorter than this aren't worth splitting.
 const SHORT_ARGUMENTS: u32 = 40;
 
@@ -55,6 +56,7 @@ pub fn lint(source: &str, source_type: SourceType, cfg: &Config) -> LintResult {
         chained: Default::default(),
         template_depth: 0,
         lists: Default::default(),
+        settled_params: Default::default(),
     };
 
     let mut finder = TemplateFinder {
@@ -83,11 +85,14 @@ pub fn fix(source: &str, source_type: SourceType, cfg: &Config) -> (String, Lint
             return (text, result);
         }
 
-        let edits: Vec<Edit> = result
+        // Spacing depends on which statements span lines, so it waits for the layout to settle.
+        let (spacing, layout): (Vec<_>, Vec<_>) = result
             .diagnostics
             .into_iter()
-            .filter_map(|d| d.fix)
-            .collect();
+            .filter(|d| d.fix.is_some())
+            .partition(|d| ["blank-before-return", "logical-spacing"].contains(&d.rule));
+        let next = if layout.is_empty() { spacing } else { layout };
+        let edits: Vec<Edit> = next.into_iter().filter_map(|d| d.fix).collect();
 
         if edits.is_empty() {
             break;
@@ -163,6 +168,8 @@ struct Linter<'s, 'c> {
     template_depth: usize,
     /// The widest splittable argument or parameter list on each over-long line.
     lists: BTreeMap<usize, (u32, Edit)>,
+    /// Parameter lists left whole because the arrow body breaks instead.
+    settled_params: Vec<Span>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -312,6 +319,12 @@ impl<'s, 'c> Linter<'s, 'c> {
     fn check_spacing(&mut self, stmts: &[Statement]) {
         for pair in stmts.windows(2) {
             let (prev, cur) = (&pair[0], &pair[1]);
+            if matches!(prev, Statement::ImportDeclaration(_))
+                && matches!(cur, Statement::ImportDeclaration(_))
+            {
+                continue;
+            }
+
             let prev_end = prev.span().end;
             let prev_line = self.lines.line(prev_end.saturating_sub(1));
             let cur_line = self.lines.line(cur.span().start);
@@ -410,9 +423,17 @@ impl<'s, 'c> Linter<'s, 'c> {
 
     fn is_plain_pair(&self, items: &[Option<Span>]) -> bool {
         let plain = |s: &Span| {
-            self.text(*s)
-                .chars()
-                .all(|c| c.is_alphanumeric() || "_$.?!".contains(c))
+            let text = self.text(*s);
+            let string = text.len() <= SHORT_STRING
+                && text.len() > 1
+                && ['\'', '"']
+                    .iter()
+                    .any(|q| text.starts_with(*q) && text.ends_with(*q));
+
+            string
+                || text
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_$.?!".contains(c))
         };
 
         items.len() == 2 && items.iter().all(|i| i.as_ref().is_some_and(plain))
@@ -797,8 +818,57 @@ impl<'s, 'c> Linter<'s, 'c> {
         );
     }
 
+    /// `const f = (…) => body` on an over-long line breaks after `=>` before anything else.
+    fn check_arrow_body(&mut self, arrow: &ArrowFunctionExpression) {
+        let Some(body) = arrow.get_expression() else {
+            return;
+        };
+        let span = body.span();
+        let head = self.src[..span.start as usize].trim_end();
+        let line = self.lines.line(arrow.span.start);
+        let signature = &self.src[self.lines.starts[line] as usize..head.len()];
+
+        if !self.cfg.rules.long_lines
+            || self.is_frozen(arrow.span.start)
+            || self.is_guarded(line)
+            || self.has_tall_template(span)
+            || self.lines.line(span.start) != line
+            || self.line_text(line).chars().count() <= LONG_LINE
+            || signature.chars().count() > LONG_LINE
+            || !head.ends_with("=>")
+            || self.text(span).starts_with(['{', '(', '[', '<'])
+        {
+            return;
+        }
+
+        let base = self.indent_of_line(line);
+        let inner = self.nested_indent(base, 1);
+        let fix = Edit {
+            start: head.len() as u32,
+            end: span.end,
+            text: format!(
+                "\n{inner}{}",
+                reindent(self.text(span), base.len(), inner.len())
+            ),
+        };
+
+        self.settled_params.push(arrow.params.span);
+        self.report(
+            "long-lines",
+            span.start,
+            "a long arrow function should break after `=>`",
+            Some(fix),
+        );
+    }
+
     fn check_type_literal(&mut self, it: &TSTypeLiteral) {
-        if it.members.len() < 2
+        let settled = self
+            .settled_params
+            .iter()
+            .any(|s| it.span.start >= s.start && it.span.end <= s.end);
+
+        if settled
+            || it.members.len() < 2
             || !self.is_long(it.span)
             || self
                 .comments
@@ -1342,6 +1412,14 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
         walk::walk_ts_type_literal(self, it);
     }
 
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let Some(Expression::ArrowFunctionExpression(arrow)) = &it.init {
+            self.check_arrow_body(arrow);
+        }
+
+        walk::walk_variable_declarator(self, it);
+    }
+
     fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
         self.check_ternary(it);
         walk::walk_conditional_expression(self, it);
@@ -1482,7 +1560,9 @@ impl<'a> Visit<'a> for Linter<'_, '_> {
                 .chain(it.rest.as_ref().map(|r| Some(r.span)))
                 .collect();
 
-            self.offer_list(it.span, &items, it.rest.is_none());
+            if !self.settled_params.contains(&it.span) {
+                self.offer_list(it.span, &items, it.rest.is_none());
+            }
         } else if let Some(BindingPattern::ObjectPattern(op)) = it.items.first().map(|p| &p.pattern)
         {
             self.param_patterns.insert(op.span.start);
